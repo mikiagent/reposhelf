@@ -56,6 +56,7 @@ export interface SnapshotResponse {
   orcaProjects: OrcaProjectRow[];
   localProjects: RepoShelfProjectRow[];
   cloudProjects: RepoShelfProjectRow[];
+  activeJobs: ProgressEvent[];
   autoHideShelved: boolean;
   uiUrl: string;
 }
@@ -63,11 +64,30 @@ export interface SnapshotResponse {
 export interface ProgressEvent {
   operation: 'dehydrate' | 'shelve' | 'wake' | 'batch' | 'scan' | 'hide';
   target: string;
+  targetKey?: string;
+  jobId?: string;
   message: string;
   percent?: number;
   phase?: string;
   done?: boolean;
   error?: string;
+}
+
+export interface JobCompletedEvent {
+  jobId: string;
+  targetKey: string;
+  operation: ProgressEvent['operation'];
+  ok: boolean;
+  message: string;
+  snapshot?: SnapshotResponse;
+}
+
+export interface StartJobResult {
+  ok: boolean;
+  jobId: string;
+  targetKey: string;
+  alreadyRunning?: boolean;
+  message: string;
 }
 
 export interface BatchPlanItem {

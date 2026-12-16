@@ -16,7 +16,6 @@ import {
   Tabs,
   Text,
   atom,
-  on,
   plugin,
   read,
   set,
@@ -26,16 +25,17 @@ import type {
   ActionResult,
   BatchOffloadScope,
   BatchPlanResponse,
+  JobCompletedEvent,
   OrcaProjectRow,
   ProgressEvent,
   RepoShelfProjectRow,
   SnapshotResponse,
+  StartJobResult,
 } from './protocol.js';
 
 const snapshotAtom = atom<SnapshotResponse | null>(null);
 const loadingAtom = atom<boolean>(false);
-const busyTargetAtom = atom<string | null>(null);
-const progressAtom = atom<ProgressEvent | null>(null);
+const activeJobsAtom = atom<Record<string, ProgressEvent>>({});
 const statusBannerAtom = atom<string | null>(null);
 const batchPlanAtom = atom<BatchPlanResponse | null>(null);
 const activeTabAtom = atom<string>('orca');
@@ -67,11 +67,23 @@ function stateBadgeTone(state: string): 'neutral' | 'accent' | 'success' | 'warn
   }
 }
 
+function hydrateActiveJobs(list: ProgressEvent[] | undefined): void {
+  const next: Record<string, ProgressEvent> = {};
+  for (const job of list ?? []) {
+    if (!job.done) {
+      const k = job.targetKey || job.target;
+      next[k] = job;
+    }
+  }
+  set(activeJobsAtom, next);
+}
+
 async function refreshSnapshot(): Promise<void> {
   set(loadingAtom, true);
   try {
     const snap = (await plugin.request('reposhelf.snapshot', undefined)) as SnapshotResponse;
     set(snapshotAtom, snap);
+    hydrateActiveJobs(snap.activeJobs);
   } catch (err) {
     set(statusBannerAtom, err instanceof Error ? err.message : String(err));
   } finally {
@@ -79,43 +91,65 @@ async function refreshSnapshot(): Promise<void> {
   }
 }
 
-async function runAction(
-  target: string,
-  method: string,
-  input: Record<string, unknown>,
-  opMeta?: { operation: ProgressEvent['operation']; label: string }
-): Promise<void> {
-  set(busyTargetAtom, target);
+async function runSyncAction(key: string, method: string, input: Record<string, unknown>): Promise<void> {
   set(statusBannerAtom, null);
-  if (opMeta) {
-    set(progressAtom, {
-      operation: opMeta.operation,
-      target: opMeta.label,
-      message: 'Starting…',
-      percent: 4,
-      done: false,
-    });
-  }
+  const prev = read(activeJobsAtom);
+  set(activeJobsAtom, {
+    ...prev,
+    [key]: { operation: 'hide', target: key, targetKey: key, message: 'Working…', percent: 30 },
+  });
   try {
     const res = (await plugin.request(method, input)) as ActionResult;
     if (res.snapshot) {
       set(snapshotAtom, res.snapshot);
+      hydrateActiveJobs(res.snapshot.activeJobs);
+    } else {
+      const cur = { ...read(activeJobsAtom) };
+      delete cur[key];
+      set(activeJobsAtom, cur);
     }
     set(statusBannerAtom, res.message);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    set(statusBannerAtom, msg);
-    if (opMeta) {
-      set(progressAtom, {
-        operation: opMeta.operation,
-        target: opMeta.label,
-        message: msg,
-        error: msg,
-        done: true,
-      });
+    const cur = { ...read(activeJobsAtom) };
+    delete cur[key];
+    set(activeJobsAtom, cur);
+    set(statusBannerAtom, err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function startJob(
+  targetKey: string,
+  method: string,
+  input: Record<string, unknown>,
+  opMeta: { operation: ProgressEvent['operation']; label: string }
+): Promise<void> {
+  set(statusBannerAtom, null);
+  const cur = read(activeJobsAtom);
+  set(activeJobsAtom, {
+    ...cur,
+    [targetKey]: {
+      operation: opMeta.operation,
+      target: opMeta.label,
+      targetKey,
+      message: 'Starting…',
+      percent: 4,
+      done: false,
+    },
+  });
+
+  try {
+    const res = (await plugin.request(method, { ...input, targetKey })) as StartJobResult;
+    if (!res.ok) {
+      const next = { ...read(activeJobsAtom) };
+      delete next[targetKey];
+      set(activeJobsAtom, next);
+      set(statusBannerAtom, res.message);
     }
-  } finally {
-    set(busyTargetAtom, null);
+  } catch (err) {
+    const next = { ...read(activeJobsAtom) };
+    delete next[targetKey];
+    set(activeJobsAtom, next);
+    set(statusBannerAtom, err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -150,14 +184,20 @@ async function toggleStarOptimistic(name: string, nextStarred: boolean): Promise
 }
 
 async function loadBatchPlan(scope: BatchOffloadScope): Promise<void> {
-  set(busyTargetAtom, 'batch-plan');
+  const cur = read(activeJobsAtom);
+  set(activeJobsAtom, {
+    ...cur,
+    'batch-plan': { operation: 'batch', target: 'plan', targetKey: 'batch-plan', message: 'Planning…' },
+  });
   try {
     const plan = (await plugin.request('reposhelf.batchPlan', { scope })) as BatchPlanResponse;
     set(batchPlanAtom, plan);
   } catch (err) {
     set(statusBannerAtom, err instanceof Error ? err.message : String(err));
   } finally {
-    set(busyTargetAtom, null);
+    const next = { ...read(activeJobsAtom) };
+    delete next['batch-plan'];
+    set(activeJobsAtom, next);
   }
 }
 
@@ -165,9 +205,30 @@ let initialized = false;
 function ensureInitialized(): void {
   if (initialized) return;
   initialized = true;
-  on('reposhelf.progress', (payload) => {
-    set(progressAtom, payload as ProgressEvent);
+
+  plugin.on('reposhelf.progress', (payload) => {
+    const ev = payload as unknown as ProgressEvent;
+    const key = ev.targetKey || ev.target;
+    const cur = { ...read(activeJobsAtom) };
+    if (ev.done) {
+      delete cur[key];
+    } else {
+      cur[key] = ev;
+    }
+    set(activeJobsAtom, cur);
   });
+
+  plugin.on('reposhelf.completed', (payload) => {
+    const ev = payload as unknown as JobCompletedEvent;
+    const cur = { ...read(activeJobsAtom) };
+    delete cur[ev.targetKey];
+    set(activeJobsAtom, cur);
+    if (ev.snapshot) {
+      set(snapshotAtom, ev.snapshot);
+    }
+    set(statusBannerAtom, ev.message);
+  });
+
   queueMicrotask(() => {
     void refreshSnapshot();
   });
@@ -178,8 +239,7 @@ export default function RepoShelfPanel() {
 
   const snapshot = read(snapshotAtom);
   const loading = read(loadingAtom);
-  const busyTarget = read(busyTargetAtom);
-  const progress = read(progressAtom);
+  const activeJobs = read(activeJobsAtom);
   const statusBanner = read(statusBannerAtom);
   const batchPlan = read(batchPlanAtom);
   const activeTab = read(activeTabAtom);
@@ -188,7 +248,7 @@ export default function RepoShelfPanel() {
     return (
       <Stack gap="md">
         <Row gap="sm" align="center">
-          <Spinner label="Scanning local repositories and GitHub shelf" labelHidden />
+          <Spinner label="Scanning local repositories and GitHub shelf" />
           <Text>Scanning local repositories &amp; GitHub shelf...</Text>
         </Row>
       </Stack>
@@ -208,6 +268,7 @@ export default function RepoShelfPanel() {
   }
 
   const { storage, orcaProjects, localProjects, cloudProjects } = snapshot;
+  const activeJobList = Object.values(activeJobs).filter((j) => !j.done && j.targetKey !== 'batch-plan');
 
   return (
     <Stack gap="md">
@@ -271,29 +332,33 @@ export default function RepoShelfPanel() {
             <Row gap="xs">
               <Button
                 size="sm"
-                disabled={busyTarget === 'hide-all'}
-                onPress={() => void runAction('hide-all', 'reposhelf.hideAllShelved', {})}
+                disabled={Boolean(activeJobs['hide-all'])}
+                onPress={() => void runSyncAction('hide-all', 'reposhelf.hideAllShelved', {})}
               >
-                Hide Shelved in Orca
+                {activeJobs['hide-all'] ? 'Hiding…' : 'Hide Shelved in Orca'}
               </Button>
             </Row>
           </Stack>
         </Callout>
       ) : null}
 
-      {progress && !progress.done ? (
-        <Callout tone={progress.error ? 'danger' : 'accent'} title={`${progress.operation.toUpperCase()}: ${progress.target}`}>
+      {activeJobList.map((job, idx) => (
+        <Callout
+          key={`${job.targetKey ?? job.target}-${idx}`}
+          tone={job.error ? 'danger' : 'accent'}
+          title={`${job.operation.toUpperCase()}: ${job.target}`}
+        >
           <Stack gap="xs">
             <Row gap="xs" align="center">
               <Spinner label="Working" labelHidden />
               <Text size="sm">
-                {typeof progress.percent === 'number' ? `${progress.percent}% · ` : ''}{progress.message}
+                {typeof job.percent === 'number' ? `${job.percent}% · ` : ''}{job.message}
               </Text>
             </Row>
-            <Progress label="Operation progress" labelHidden value={progress.percent ?? 8} />
+            <Progress label="Operation progress" labelHidden value={job.percent ?? 8} />
           </Stack>
         </Callout>
-      ) : null}
+      ))}
 
       {statusBanner ? (
         <Callout tone="neutral" title="Status">
@@ -305,7 +370,8 @@ export default function RepoShelfPanel() {
         <Tab value="orca" label={`Orca Projects (${orcaProjects.length})`}>
           <List>
             {orcaProjects.map((op: OrcaProjectRow, idx: number) => {
-              const isBusy = busyTarget === op.orcaProjectId;
+              const job = activeJobs[op.orcaProjectId] ?? activeJobs[op.repoName ?? op.orcaName];
+              const isBusy = Boolean(job);
               return (
                 <ListItem
                   key={`${op.orcaProjectId}-${idx}`}
@@ -322,7 +388,7 @@ export default function RepoShelfPanel() {
                           size="sm"
                           disabled={isBusy}
                           onPress={() =>
-                            void runAction(
+                            void startJob(
                               op.orcaProjectId,
                               'reposhelf.wake',
                               {
@@ -343,7 +409,7 @@ export default function RepoShelfPanel() {
                             variant="outline"
                             disabled={isBusy}
                             onPress={() =>
-                              void runAction(
+                              void startJob(
                                 op.orcaProjectId,
                                 'reposhelf.dehydrate',
                                 { target: op.orcaPath || op.orcaName },
@@ -351,13 +417,13 @@ export default function RepoShelfPanel() {
                               )
                             }
                           >
-                            {isBusy && progress?.operation === 'dehydrate' ? 'Dehydrating…' : 'Dehydrate'}
+                            {isBusy && job?.operation === 'dehydrate' ? 'Dehydrating…' : 'Dehydrate'}
                           </Button>
                           <Button
                             size="sm"
                             disabled={isBusy}
                             onPress={() =>
-                              void runAction(
+                              void startJob(
                                 op.orcaProjectId,
                                 'reposhelf.shelve',
                                 { target: op.orcaPath || op.orcaName },
@@ -365,7 +431,7 @@ export default function RepoShelfPanel() {
                               )
                             }
                           >
-                            {isBusy && progress?.operation === 'shelve' ? 'Shelving…' : 'Shelve'}
+                            {isBusy && job?.operation === 'shelve' ? 'Shelving…' : 'Shelve'}
                           </Button>
                         </>
                       )}
@@ -375,11 +441,11 @@ export default function RepoShelfPanel() {
                         <Row gap="xs" align="center">
                           <Spinner label="Working" labelHidden />
                           <Text size="sm">
-                            {typeof progress?.percent === 'number' ? `${progress.percent}% · ` : ''}
-                            {progress?.message ?? 'Working…'}
+                            {typeof job?.percent === 'number' ? `${job.percent}% · ` : ''}
+                            {job?.message ?? 'Working…'}
                           </Text>
                         </Row>
-                        <Progress label="Project progress" labelHidden value={progress?.percent ?? 8} />
+                        <Progress label="Project progress" labelHidden value={job?.percent ?? 8} />
                       </Stack>
                     ) : null}
                   </Stack>
@@ -392,7 +458,8 @@ export default function RepoShelfPanel() {
         <Tab value="local" label={`All Local (${localProjects.length})`}>
           <List>
             {localProjects.map((p: RepoShelfProjectRow, idx: number) => {
-              const isBusy = busyTarget === p.name;
+              const job = activeJobs[p.name] ?? (p.orcaProjectId ? activeJobs[p.orcaProjectId] : undefined);
+              const isBusy = Boolean(job);
               return (
                 <ListItem
                   key={`${p.path || p.name}-${idx}`}
@@ -415,7 +482,7 @@ export default function RepoShelfPanel() {
                         variant="outline"
                         disabled={isBusy}
                         onPress={() =>
-                          void runAction(
+                          void startJob(
                             p.name,
                             'reposhelf.dehydrate',
                             { target: p.path || p.name },
@@ -423,13 +490,13 @@ export default function RepoShelfPanel() {
                           )
                         }
                       >
-                        {isBusy && progress?.operation === 'dehydrate' ? 'Dehydrating…' : 'Dehydrate'}
+                        {isBusy && job?.operation === 'dehydrate' ? 'Dehydrating…' : 'Dehydrate'}
                       </Button>
                       <Button
                         size="sm"
                         disabled={isBusy}
                         onPress={() =>
-                          void runAction(
+                          void startJob(
                             p.name,
                             'reposhelf.shelve',
                             { target: p.path || p.name },
@@ -437,7 +504,7 @@ export default function RepoShelfPanel() {
                           )
                         }
                       >
-                        {isBusy && progress?.operation === 'shelve' ? 'Shelving…' : 'Shelve'}
+                        {isBusy && job?.operation === 'shelve' ? 'Shelving…' : 'Shelve'}
                       </Button>
                     </Row>
                     {isBusy ? (
@@ -445,11 +512,11 @@ export default function RepoShelfPanel() {
                         <Row gap="xs" align="center">
                           <Spinner label="Working" labelHidden />
                           <Text size="sm">
-                            {typeof progress?.percent === 'number' ? `${progress.percent}% · ` : ''}
-                            {progress?.message ?? 'Working…'}
+                            {typeof job?.percent === 'number' ? `${job.percent}% · ` : ''}
+                            {job?.message ?? 'Working…'}
                           </Text>
                         </Row>
-                        <Progress label="Project progress" labelHidden value={progress?.percent ?? 8} />
+                        <Progress label="Project progress" labelHidden value={job?.percent ?? 8} />
                       </Stack>
                     ) : null}
                   </Stack>
@@ -462,7 +529,8 @@ export default function RepoShelfPanel() {
         <Tab value="cloud" label={`GitHub Cloud (${cloudProjects.length})`}>
           <List>
             {cloudProjects.map((p: RepoShelfProjectRow, idx: number) => {
-              const isBusy = busyTarget === p.name;
+              const job = activeJobs[p.name] ?? (p.orcaProjectId ? activeJobs[p.orcaProjectId] : undefined);
+              const isBusy = Boolean(job);
               return (
                 <ListItem
                   key={`${p.githubRepo ?? p.name}-${idx}`}
@@ -476,7 +544,7 @@ export default function RepoShelfPanel() {
                         size="sm"
                         disabled={isBusy}
                         onPress={() =>
-                          void runAction(
+                          void startJob(
                             p.name,
                             'reposhelf.wake',
                             { target: p.githubRepo ?? p.name },
@@ -492,11 +560,11 @@ export default function RepoShelfPanel() {
                         <Row gap="xs" align="center">
                           <Spinner label="Working" labelHidden />
                           <Text size="sm">
-                            {typeof progress?.percent === 'number' ? `${progress.percent}% · ` : ''}
-                            {progress?.message ?? 'Working…'}
+                            {typeof job?.percent === 'number' ? `${job.percent}% · ` : ''}
+                            {job?.message ?? 'Working…'}
                           </Text>
                         </Row>
-                        <Progress label="Project progress" labelHidden value={progress?.percent ?? 8} />
+                        <Progress label="Project progress" labelHidden value={job?.percent ?? 8} />
                       </Stack>
                     ) : null}
                   </Stack>
@@ -512,16 +580,16 @@ export default function RepoShelfPanel() {
               <Button
                 size="sm"
                 variant="outline"
-                disabled={busyTarget === 'batch-plan'}
+                disabled={Boolean(activeJobs['batch-plan'])}
                 onPress={() => void loadBatchPlan('non-starred')}
               >
                 Preview Non-Starred Offload
               </Button>
               <Button
                 size="sm"
-                disabled={busyTarget === 'batch-exec'}
+                disabled={Boolean(activeJobs['batch-exec'])}
                 onPress={() =>
-                  void runAction(
+                  void startJob(
                     'batch-exec',
                     'reposhelf.batchExecute',
                     { scope: 'non-starred' },
@@ -529,7 +597,7 @@ export default function RepoShelfPanel() {
                   )
                 }
               >
-                {busyTarget === 'batch-exec' ? 'Offloading…' : 'Offload All Non-Starred to Private GitHub'}
+                {activeJobs['batch-exec'] ? 'Offloading…' : 'Offload All Non-Starred to Private GitHub'}
               </Button>
             </Row>
 

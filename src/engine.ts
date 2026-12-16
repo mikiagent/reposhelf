@@ -1174,6 +1174,8 @@ export async function executeShelve(
   };
 }
 
+const activeWakes = new Map<string, Promise<WakeResult>>();
+
 export async function executeWake(target: string, options: WakeOptions = {}): Promise<WakeResult> {
   const report = (message: string, percent: number, phase: string): void => {
     options.onProgress?.(message, { message, percent, phase });
@@ -1278,102 +1280,120 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
     }
   }
 
-  const parentDir = path.dirname(destPath);
-  await fs.mkdir(parentDir, { recursive: true });
-  const stagingDir = path.join(
-    parentDir,
-    `.${path.basename(destPath)}.reposhelf-waking-${crypto.randomBytes(4).toString('hex')}`
-  );
-
-  try {
-    report(
-      `Cloning ${githubRepo ?? name} (${options.fullClone ? 'full' : 'partial'} clone)...`,
-      15,
-      'clone'
-    );
-    await clonePartialWithFallback(
-      remoteUrl,
-      stagingDir,
-      Boolean(options.fullClone),
-      options.onProgress
-    );
-
-    let restoredWip = false;
-    if (wipRef) {
-      report(`Restoring dirty WIP snapshot (${wipRef})...`, 79, 'wip');
-      await restoreWipSnapshot(stagingDir, wipRef, branch, baseSha, options.onProgress);
-      restoredWip = true;
-    } else {
-      report(`Checking out branch ${branch}...`, 80, 'checkout');
-      await checkoutBranch(stagingDir, branch, baseSha);
-    }
-
-    report('Restoring encrypted .env / secret vault...', 86, 'vault');
-    const restoredVaultFiles = await restoreVault(repoKey, stagingDir);
-    let restoredReleaseAssets: string[] = [];
-    if (releaseAssets.length > 0 && githubRepo) {
-      report(`Downloading ${releaseAssets.length} large release asset(s)...`, 90, 'assets');
-      restoredReleaseAssets = await downloadSpilloverAssets(githubRepo, stagingDir, releaseAssets);
-    }
-
-    report(`Moving repository into ${destPath}...`, 94, 'finalize');
-    if (replacingStub) {
-      await fs.rm(path.join(destPath, STUB_FILE_NAME), { force: true });
-      await fs.rm(path.join(destPath, STUB_README_NAME), { force: true });
-      await fs.rm(destPath, { recursive: true, force: true });
-    }
-    await fs.rename(stagingDir, destPath);
-
-    let cleanedRemoteWip = false;
-    if (restoredWip && wipRef && !options.keepWip) {
-      report('Cleaning remote dehydrated WIP ref...', 96, 'cleanup');
-      cleanedRemoteWip = await deleteRemoteRef(destPath, 'origin', wipRef);
-    }
-
-    let installedDeps: string | null = null;
-    if (options.install) {
-      const installCmd = await detectInstallCommand(destPath);
-      if (installCmd) {
-        report(`Installing dependencies (${installCmd.label})...`, 98, 'install');
-        await execFileAsync(installCmd.cmd, installCmd.args, { cwd: destPath });
-        installedDeps = installCmd.label;
-      }
-    }
-
-    const sizeBytes = await getDirectorySize(destPath);
-    await upsertRegistryEntry({
-      repoKey,
-      name,
-      state: 'active',
-      localPath: destPath,
-      remoteUrl,
-      githubRepo,
-      branch,
-      baseSha,
-      dehydratedRef: null,
-      wipRef: null,
-      wipSha: null,
-      updatedAt: new Date().toISOString(),
-    });
-
-    report(`Ready at ${destPath}`, 100, 'done');
-
-    return {
-      name,
-      repoKey,
-      destPath,
-      branch,
-      restoredWip,
-      cleanedRemoteWip,
-      restoredVaultFiles,
-      restoredReleaseAssets,
-      installedDeps,
-      sizeBytes,
-    };
-  } catch (err) {
-    await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
-    throw err;
+  const dedupeKey = path.resolve(destPath).toLowerCase();
+  const inFlight = activeWakes.get(dedupeKey);
+  if (inFlight) {
+    return inFlight;
   }
+
+  const runWake = async (): Promise<WakeResult> => {
+    const parentDir = path.dirname(destPath);
+    await fs.mkdir(parentDir, { recursive: true });
+    const stagingDir = path.join(
+      parentDir,
+      `.${path.basename(destPath)}.reposhelf-waking-${crypto.randomBytes(4).toString('hex')}`
+    );
+
+    try {
+      report(
+        `Cloning ${githubRepo ?? name} (${options.fullClone ? 'full' : 'partial'} clone)...`,
+        15,
+        'clone'
+      );
+      await clonePartialWithFallback(
+        remoteUrl,
+        stagingDir,
+        Boolean(options.fullClone),
+        options.onProgress,
+        {
+          branch,
+          noCheckout: !options.fullClone,
+        }
+      );
+
+      let restoredWip = false;
+      if (wipRef) {
+        report(`Restoring dirty WIP snapshot (${wipRef})...`, 35, 'wip');
+        await restoreWipSnapshot(stagingDir, wipRef, branch, baseSha, options.onProgress);
+        restoredWip = true;
+      } else {
+        report(`Checking out branch ${branch}...`, 40, 'checkout');
+        await checkoutBranch(stagingDir, branch, baseSha, options.onProgress);
+      }
+
+      report('Restoring encrypted .env / secret vault...', 86, 'vault');
+      const restoredVaultFiles = await restoreVault(repoKey, stagingDir);
+      let restoredReleaseAssets: string[] = [];
+      if (releaseAssets.length > 0 && githubRepo) {
+        report(`Downloading ${releaseAssets.length} large release asset(s)...`, 90, 'assets');
+        restoredReleaseAssets = await downloadSpilloverAssets(githubRepo, stagingDir, releaseAssets);
+      }
+
+      report(`Moving repository into ${destPath}...`, 94, 'finalize');
+      if (replacingStub) {
+        await fs.rm(path.join(destPath, STUB_FILE_NAME), { force: true });
+        await fs.rm(path.join(destPath, STUB_README_NAME), { force: true });
+        await fs.rm(destPath, { recursive: true, force: true });
+      }
+      await fs.rename(stagingDir, destPath);
+
+      let cleanedRemoteWip = false;
+      if (restoredWip && wipRef && !options.keepWip) {
+        report('Cleaning remote dehydrated WIP ref...', 96, 'cleanup');
+        cleanedRemoteWip = await deleteRemoteRef(destPath, 'origin', wipRef);
+      }
+
+      let installedDeps: string | null = null;
+      if (options.install) {
+        const installCmd = await detectInstallCommand(destPath);
+        if (installCmd) {
+          report(`Installing dependencies (${installCmd.label})...`, 98, 'install');
+          await execFileAsync(installCmd.cmd, installCmd.args, { cwd: destPath });
+          installedDeps = installCmd.label;
+        }
+      }
+
+      const sizeBytes = await getDirectorySize(destPath);
+      await upsertRegistryEntry({
+        repoKey,
+        name,
+        state: 'active',
+        localPath: destPath,
+        remoteUrl,
+        githubRepo,
+        branch,
+        baseSha,
+        dehydratedRef: null,
+        wipRef: null,
+        wipSha: null,
+        updatedAt: new Date().toISOString(),
+      });
+
+      report(`Ready at ${destPath}`, 100, 'done');
+
+      return {
+        name,
+        repoKey,
+        destPath,
+        branch,
+        restoredWip,
+        cleanedRemoteWip,
+        restoredVaultFiles,
+        restoredReleaseAssets,
+        installedDeps,
+        sizeBytes,
+      };
+    } catch (err) {
+      await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
+  };
+
+  const promise = runWake().finally(() => {
+    activeWakes.delete(dedupeKey);
+  });
+  activeWakes.set(dedupeKey, promise);
+  return promise;
 }
 
 export async function getVaultForProject(repoKey: string): Promise<VaultSummary | null> {

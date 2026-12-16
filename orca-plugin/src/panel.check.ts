@@ -79,6 +79,7 @@ const populatedSnapshot: SnapshotResponse = {
       orcaHidden: false,
     },
   ],
+  activeJobs: [],
   autoHideShelved: true,
   uiUrl: 'http://127.0.0.1:4747',
 };
@@ -102,6 +103,7 @@ const emptySnapshot: SnapshotResponse = {
   orcaProjects: [],
   localProjects: [],
   cloudProjects: [],
+  activeJobs: [],
   autoHideShelved: true,
   uiUrl: 'http://127.0.0.1:4747',
 };

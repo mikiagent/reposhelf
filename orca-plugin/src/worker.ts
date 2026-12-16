@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { OrcaWorkerApi } from 'orca/worker';
@@ -5,11 +6,13 @@ import type {
   ActionResult,
   BatchOffloadScope,
   BatchPlanResponse,
+  JobCompletedEvent,
   OrcaProjectRow,
   ProgressEvent,
   ProjectState,
   RepoShelfProjectRow,
   SnapshotResponse,
+  StartJobResult,
 } from './protocol.js';
 
 type OrcaProject = {
@@ -33,6 +36,7 @@ type OrcaWorkspace = {
 };
 
 let autoHideShelved = true;
+const activeJobs = new Map<string, ProgressEvent>();
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -86,8 +90,24 @@ async function safeHostCall<T>(
 }
 
 function postProgress(orca: OrcaWorkerApi, ev: ProgressEvent): void {
+  if (ev.targetKey) {
+    if (ev.done) {
+      activeJobs.delete(ev.targetKey);
+    } else {
+      activeJobs.set(ev.targetKey, ev);
+    }
+  }
   try {
     orca.panels.post('reposhelf.progress', ev);
+  } catch {
+    // Ignore when no panels are open or in check harness
+  }
+}
+
+function postCompleted(orca: OrcaWorkerApi, ev: JobCompletedEvent): void {
+  activeJobs.delete(ev.targetKey);
+  try {
+    orca.panels.post('reposhelf.completed', ev);
   } catch {
     // Ignore when no panels are open or in check harness
   }
@@ -229,6 +249,7 @@ async function buildSnapshot(orca: OrcaWorkerApi): Promise<SnapshotResponse> {
     orcaProjects,
     localProjects,
     cloudProjects,
+    activeJobs: Array.from(activeJobs.values()),
     autoHideShelved,
     uiUrl: 'http://127.0.0.1:4747',
   };
@@ -256,6 +277,114 @@ async function hideMatchingOrcaProjects(orca: OrcaWorkerApi, targetPathOrName: s
     }
   }
   return updated;
+}
+
+function launchBackgroundJob(
+  orca: OrcaWorkerApi,
+  opts: {
+    targetKey: string;
+    operation: ProgressEvent['operation'];
+    targetLabel: string;
+    initialMessage: string;
+    initialPercent: number;
+  },
+  run: (emit: (ev: Omit<ProgressEvent, 'operation' | 'targetKey' | 'jobId'>) => void) => Promise<string>
+): StartJobResult {
+  const existing = activeJobs.get(opts.targetKey);
+  if (existing && !existing.done) {
+    return {
+      ok: true,
+      jobId: existing.jobId ?? 'active',
+      targetKey: opts.targetKey,
+      alreadyRunning: true,
+      message: `${opts.targetLabel} is already in progress`,
+    };
+  }
+
+  const jobId = randomUUID().slice(0, 8);
+  const startEv: ProgressEvent = {
+    operation: opts.operation,
+    target: opts.targetLabel,
+    targetKey: opts.targetKey,
+    jobId,
+    message: opts.initialMessage,
+    percent: opts.initialPercent,
+    done: false,
+  };
+  postProgress(orca, startEv);
+
+  void (async () => {
+    try {
+      const doneMessage = await run((partial) => {
+        postProgress(orca, {
+          operation: opts.operation,
+          target: partial.target || opts.targetLabel,
+          targetKey: opts.targetKey,
+          jobId,
+          message: partial.message,
+          percent: partial.percent,
+          phase: partial.phase,
+          done: false,
+        });
+      });
+
+      postProgress(orca, {
+        operation: opts.operation,
+        target: opts.targetLabel,
+        targetKey: opts.targetKey,
+        jobId,
+        message: 'Refreshing Orca & RepoShelf state...',
+        percent: 96,
+        done: false,
+      });
+
+      const snapshot = await buildSnapshot(orca).catch(() => undefined);
+      postProgress(orca, {
+        operation: opts.operation,
+        target: opts.targetLabel,
+        targetKey: opts.targetKey,
+        jobId,
+        message: doneMessage,
+        percent: 100,
+        done: true,
+      });
+      postCompleted(orca, {
+        jobId,
+        targetKey: opts.targetKey,
+        operation: opts.operation,
+        ok: true,
+        message: doneMessage,
+        snapshot,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const snapshot = await buildSnapshot(orca).catch(() => undefined);
+      postProgress(orca, {
+        operation: opts.operation,
+        target: opts.targetLabel,
+        targetKey: opts.targetKey,
+        jobId,
+        message: msg,
+        error: msg,
+        done: true,
+      });
+      postCompleted(orca, {
+        jobId,
+        targetKey: opts.targetKey,
+        operation: opts.operation,
+        ok: false,
+        message: msg,
+        snapshot,
+      });
+    }
+  })();
+
+  return {
+    ok: true,
+    jobId,
+    targetKey: opts.targetKey,
+    message: `Started ${opts.operation} for ${opts.targetLabel}`,
+  };
 }
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
@@ -287,165 +416,122 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     };
   });
 
-  orca.panels.handle('reposhelf.dehydrate', async (input): Promise<ActionResult> => {
-    const payload = (input ?? {}) as { target?: string };
-    if (!payload.target) return { ok: false, message: 'Missing target' };
-    postProgress(orca, {
-      operation: 'dehydrate',
-      target: payload.target,
-      message: `Stripping build artifacts in ${payload.target}...`,
-      percent: 15,
-    });
-    try {
-      const engine = await loadEngine();
-      const res = await engine.executeDehydrate(payload.target);
-      postProgress(orca, {
-        operation: 'dehydrate',
-        target: res.name,
-        message: 'Refreshing Orca & RepoShelf state...',
-        percent: 96,
-        done: false,
-      });
-      const snapshot = await buildSnapshot(orca);
-      postProgress(orca, {
-        operation: 'dehydrate',
-        target: res.name,
-        message: `Reclaimed ${formatBytes(res.reclaimedBytes)} from ${res.name}`,
-        percent: 100,
-        done: true,
-      });
-      return {
-        ok: true,
-        message: `Dehydrated ${res.name} (freed ${formatBytes(res.reclaimedBytes)})`,
-        snapshot,
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      postProgress(orca, { operation: 'dehydrate', target: payload.target, message: msg, error: msg, done: true });
-      return { ok: false, message: msg };
+  orca.panels.handle('reposhelf.dehydrate', async (input): Promise<StartJobResult> => {
+    const payload = (input ?? {}) as { target?: string; targetKey?: string };
+    if (!payload.target) {
+      return { ok: false, jobId: '', targetKey: '', message: 'Missing target' };
     }
+    const target = payload.target;
+    const targetKey = payload.targetKey || target;
+    return launchBackgroundJob(
+      orca,
+      {
+        targetKey,
+        operation: 'dehydrate',
+        targetLabel: target.split('/').pop() || target,
+        initialMessage: `Stripping build artifacts in ${target}...`,
+        initialPercent: 15,
+      },
+      async () => {
+        const engine = await loadEngine();
+        const res = await engine.executeDehydrate(target);
+        return `Dehydrated ${res.name} (freed ${formatBytes(res.reclaimedBytes)})`;
+      }
+    );
   });
 
-  orca.panels.handle('reposhelf.shelve', async (input): Promise<ActionResult> => {
-    const payload = (input ?? {}) as { target?: string; note?: string; force?: boolean };
-    if (!payload.target) return { ok: false, message: 'Missing target' };
-
-    postProgress(orca, {
-      operation: 'shelve',
-      target: payload.target,
-      message: `Offloading ${payload.target} to GitHub...`,
-      percent: 8,
-    });
-
-    try {
-      const engine = await loadEngine();
-      const res = await engine.executeShelve(payload.target, {
-        createRepo: true,
-        force: payload.force,
-        note: payload.note,
-        onProgress: (step, detail) => {
-          postProgress(orca, {
-            operation: 'shelve',
-            target: payload.target!,
-            message: step,
-            percent: detail?.percent,
-            phase: detail?.phase,
-          });
-        },
-      });
-
-      if (autoHideShelved) {
-        await hideMatchingOrcaProjects(orca, res.plan.targetPath, true);
-        await hideMatchingOrcaProjects(orca, res.plan.name, true);
-      }
-
-      postProgress(orca, {
-        operation: 'shelve',
-        target: res.plan.name,
-        message: 'Refreshing Orca & RepoShelf state...',
-        percent: 96,
-        done: false,
-      });
-
-      const snapshot = await buildSnapshot(orca);
-      postProgress(orca, {
-        operation: 'shelve',
-        target: res.plan.name,
-        message: `Shelved ${res.plan.name} (freed ${formatBytes(res.freedBytes)})`,
-        percent: 100,
-        done: true,
-      });
-      return {
-        ok: true,
-        message: `Shelved ${res.plan.name} (${formatBytes(res.freedBytes)} freed)`,
-        snapshot,
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      postProgress(orca, { operation: 'shelve', target: payload.target, message: msg, error: msg, done: true });
-      return { ok: false, message: msg };
+  orca.panels.handle('reposhelf.shelve', async (input): Promise<StartJobResult> => {
+    const payload = (input ?? {}) as {
+      target?: string;
+      targetKey?: string;
+      note?: string;
+      force?: boolean;
+    };
+    if (!payload.target) {
+      return { ok: false, jobId: '', targetKey: '', message: 'Missing target' };
     }
+    const target = payload.target;
+    const targetKey = payload.targetKey || target;
+    return launchBackgroundJob(
+      orca,
+      {
+        targetKey,
+        operation: 'shelve',
+        targetLabel: target.split('/').pop() || target,
+        initialMessage: `Offloading ${target} to GitHub...`,
+        initialPercent: 8,
+      },
+      async (emit) => {
+        const engine = await loadEngine();
+        const res = await engine.executeShelve(target, {
+          createRepo: true,
+          force: payload.force,
+          note: payload.note,
+          onProgress: (step, detail) => {
+            emit({
+              target: target.split('/').pop() || target,
+              message: step,
+              percent: detail?.percent,
+              phase: detail?.phase,
+            });
+          },
+        });
+
+        if (autoHideShelved) {
+          await hideMatchingOrcaProjects(orca, res.plan.targetPath, true);
+          await hideMatchingOrcaProjects(orca, res.plan.name, true);
+        }
+
+        return `Shelved ${res.plan.name} (${formatBytes(res.freedBytes)} freed)`;
+      }
+    );
   });
 
-  orca.panels.handle('reposhelf.wake', async (input): Promise<ActionResult> => {
-    const payload = (input ?? {}) as { target?: string; dir?: string; workspaceId?: string };
-    if (!payload.target) return { ok: false, message: 'Missing target' };
-
-    postProgress(orca, {
-      operation: 'wake',
-      target: payload.target,
-      message: `Restoring ${payload.target} from GitHub...`,
-      percent: 5,
-    });
-
-    try {
-      const engine = await loadEngine();
-      const res = await engine.executeWake(payload.target, {
-        dir: payload.dir,
-        onProgress: (step, detail) => {
-          postProgress(orca, {
-            operation: 'wake',
-            target: payload.target!,
-            message: step,
-            percent: detail?.percent,
-            phase: detail?.phase,
-          });
-        },
-      });
-
-      await hideMatchingOrcaProjects(orca, res.destPath, false);
-      await hideMatchingOrcaProjects(orca, res.name, false);
-
-      if (payload.workspaceId) {
-        await safeHostCall(orca, 'workspace.open', { workspaceId: payload.workspaceId });
-      }
-
-      postProgress(orca, {
-        operation: 'wake',
-        target: res.name,
-        message: 'Refreshing Orca & RepoShelf state...',
-        percent: 96,
-        done: false,
-      });
-
-      const snapshot = await buildSnapshot(orca);
-      postProgress(orca, {
-        operation: 'wake',
-        target: res.name,
-        message: `Restored ${res.name} to ${res.destPath}`,
-        percent: 100,
-        done: true,
-      });
-      return {
-        ok: true,
-        message: `Woke ${res.name} (${res.branch})`,
-        snapshot,
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      postProgress(orca, { operation: 'wake', target: payload.target, message: msg, error: msg, done: true });
-      return { ok: false, message: msg };
+  orca.panels.handle('reposhelf.wake', async (input): Promise<StartJobResult> => {
+    const payload = (input ?? {}) as {
+      target?: string;
+      targetKey?: string;
+      dir?: string;
+      workspaceId?: string;
+    };
+    if (!payload.target) {
+      return { ok: false, jobId: '', targetKey: '', message: 'Missing target' };
     }
+    const target = payload.target;
+    const targetKey = payload.targetKey || target;
+    return launchBackgroundJob(
+      orca,
+      {
+        targetKey,
+        operation: 'wake',
+        targetLabel: target.split('/').pop() || target,
+        initialMessage: `Resolving ${target} & starting GitHub clone...`,
+        initialPercent: 5,
+      },
+      async (emit) => {
+        const engine = await loadEngine();
+        const res = await engine.executeWake(target, {
+          dir: payload.dir,
+          onProgress: (step, detail) => {
+            emit({
+              target: target.split('/').pop() || target,
+              message: step,
+              percent: detail?.percent,
+              phase: detail?.phase,
+            });
+          },
+        });
+
+        await hideMatchingOrcaProjects(orca, res.destPath, false);
+        await hideMatchingOrcaProjects(orca, res.name, false);
+
+        if (payload.workspaceId) {
+          await safeHostCall(orca, 'workspace.open', { workspaceId: payload.workspaceId });
+        }
+
+        return `Woke ${res.name} (${res.branch}) at ${res.destPath}`;
+      }
+    );
   });
 
   orca.panels.handle('reposhelf.hideAllShelved', async (): Promise<ActionResult> => {
@@ -504,86 +590,63 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     };
   });
 
-  orca.panels.handle('reposhelf.batchExecute', async (input): Promise<ActionResult> => {
-    const payload = (input ?? {}) as { scope?: BatchOffloadScope; targets?: string[] };
+  orca.panels.handle('reposhelf.batchExecute', async (input): Promise<StartJobResult> => {
+    const payload = (input ?? {}) as { scope?: BatchOffloadScope; targets?: string[]; targetKey?: string };
     const scope = payload.scope === 'all' ? 'all' : 'unstarred';
-    postProgress(orca, {
-      operation: 'batch',
-      target: scope,
-      message: `Starting batch offload (${scope})...`,
-    });
+    const targetKey = payload.targetKey || 'batch-exec';
+    return launchBackgroundJob(
+      orca,
+      {
+        targetKey,
+        operation: 'batch',
+        targetLabel: scope,
+        initialMessage: `Starting batch offload (${scope})...`,
+        initialPercent: 5,
+      },
+      async (emit) => {
+        const engine = await loadEngine();
+        const res = await engine.executeBatchShelve({
+          scope,
+          targets: payload.targets,
+          createRepo: true,
+          onEvent: (ev) => {
+            if (ev.type === 'start') {
+              emit({
+                target: scope,
+                message: `Offloading ${ev.readyCount}/${ev.total} projects (${formatBytes(ev.totalFreeableBytes)})`,
+                percent: 5,
+              });
+            } else if (ev.type === 'item-start') {
+              emit({
+                target: ev.name,
+                message: `[${ev.index + 1}/${ev.total}] Shelving ${ev.name} (${formatBytes(ev.sizeBytes)})`,
+                percent: Math.round((ev.index / Math.max(1, ev.total)) * 90),
+              });
+            } else if (ev.type === 'step') {
+              emit({
+                target: ev.name,
+                message: `${ev.name}: ${ev.message}`,
+              });
+            } else if (ev.type === 'item-done') {
+              emit({
+                target: ev.name,
+                message: `${ev.name}: ${ev.status}${ev.freedBytes > 0 ? ` (${formatBytes(ev.freedBytes)} freed)` : ''}`,
+                percent: Math.round(((ev.index + 1) / Math.max(1, ev.total)) * 90),
+              });
+            }
+          },
+        });
 
-    try {
-      const engine = await loadEngine();
-      const res = await engine.executeBatchShelve({
-        scope,
-        targets: payload.targets,
-        createRepo: true,
-        onEvent: (ev) => {
-          if (ev.type === 'start') {
-            postProgress(orca, {
-              operation: 'batch',
-              target: scope,
-              message: `Offloading ${ev.readyCount}/${ev.total} projects (${formatBytes(ev.totalFreeableBytes)})`,
-              percent: 0,
-            });
-          } else if (ev.type === 'item-start') {
-            postProgress(orca, {
-              operation: 'batch',
-              target: ev.name,
-              message: `[${ev.index + 1}/${ev.total}] Shelving ${ev.name} (${formatBytes(ev.sizeBytes)})`,
-              percent: Math.round((ev.index / Math.max(1, ev.total)) * 100),
-            });
-          } else if (ev.type === 'step') {
-            postProgress(orca, {
-              operation: 'batch',
-              target: ev.name,
-              message: `${ev.name}: ${ev.message}`,
-            });
-          } else if (ev.type === 'item-done') {
-            postProgress(orca, {
-              operation: 'batch',
-              target: ev.name,
-              message: `${ev.name}: ${ev.status}${ev.freedBytes > 0 ? ` (${formatBytes(ev.freedBytes)} freed)` : ''}`,
-              percent: Math.round(((ev.index + 1) / Math.max(1, ev.total)) * 100),
-            });
+        if (autoHideShelved) {
+          for (const item of res.succeeded) {
+            await hideMatchingOrcaProjects(orca, item.localPath, true);
+            await hideMatchingOrcaProjects(orca, item.name, true);
           }
-        },
-      });
-
-      if (autoHideShelved) {
-        for (const item of res.succeeded) {
-          await hideMatchingOrcaProjects(orca, item.localPath, true);
-          await hideMatchingOrcaProjects(orca, item.name, true);
         }
+
+        return `Shelved ${res.succeeded.length} project(s), freed ${formatBytes(res.totalFreedBytes)}`;
       }
-
-      postProgress(orca, {
-        operation: 'batch',
-        target: scope,
-        message: 'Refreshing Orca & RepoShelf state...',
-        percent: 96,
-        done: false,
-      });
-
-      const snapshot = await buildSnapshot(orca);
-      postProgress(orca, {
-        operation: 'batch',
-        target: scope,
-        message: `Batch complete: ${res.succeeded.length} shelved, ${formatBytes(res.totalFreedBytes)} freed`,
-        percent: 100,
-        done: true,
-      });
-      return {
-        ok: true,
-        message: `Shelved ${res.succeeded.length} project(s), freed ${formatBytes(res.totalFreedBytes)}`,
-        snapshot,
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      postProgress(orca, { operation: 'batch', target: scope, message: msg, error: msg, done: true });
-      return { ok: false, message: msg };
-    }
+    );
   });
 
   orca.commands.register('reposhelf.refresh', async () => {

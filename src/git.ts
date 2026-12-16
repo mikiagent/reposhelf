@@ -359,29 +359,73 @@ function makeGitProgressEmitter(
   };
 }
 
+export interface CloneOptions {
+  branch?: string;
+  noCheckout?: boolean;
+}
+
 export async function clonePartialWithFallback(
   remoteUrl: string,
   targetDir: string,
   fullClone = false,
-  onProgress?: (step: string, detail?: ProgressDetail) => void
+  onProgress?: (step: string, detail?: ProgressDetail) => void,
+  opts: CloneOptions = {}
 ): Promise<void> {
+  const noCheckoutArgs = opts.noCheckout ? ['--no-checkout'] : [];
+  const cloneRangeEnd = opts.noCheckout && !fullClone ? 35 : 78;
+  const cloneEnv = { GIT_PROGRESS_DELAY: '0' };
+
   if (!fullClone) {
+    if (opts.branch && opts.branch !== 'HEAD') {
+      const single = await tryExecFileStream(
+        'git',
+        [
+          'clone',
+          '--progress',
+          '--filter=blob:none',
+          ...noCheckoutArgs,
+          '--branch',
+          opts.branch,
+          '--single-branch',
+          remoteUrl,
+          targetDir,
+        ],
+        {
+          timeoutMs: 0,
+          env: cloneEnv,
+          onStderrLine: makeGitProgressEmitter(15, cloneRangeEnd, 'clone', onProgress),
+        }
+      );
+      if (single.ok) {
+        return;
+      }
+      await fs.rm(targetDir, { recursive: true, force: true }).catch(() => {});
+    }
+
     const partial = await tryExecFileStream(
       'git',
-      ['clone', '--progress', '--filter=blob:none', remoteUrl, targetDir],
+      ['clone', '--progress', '--filter=blob:none', ...noCheckoutArgs, remoteUrl, targetDir],
       {
-        timeoutMs: 300_000,
-        onStderrLine: makeGitProgressEmitter(15, 78, 'clone', onProgress),
+        timeoutMs: 0,
+        env: cloneEnv,
+        onStderrLine: makeGitProgressEmitter(15, cloneRangeEnd, 'clone', onProgress),
       }
     );
     if (partial.ok) {
       return;
     }
+    await fs.rm(targetDir, { recursive: true, force: true }).catch(() => {});
   }
-  await execFileStream('git', ['clone', '--progress', remoteUrl, targetDir], {
-    timeoutMs: 300_000,
-    onStderrLine: makeGitProgressEmitter(15, 78, 'clone', onProgress),
-  });
+
+  await execFileStream(
+    'git',
+    ['clone', '--progress', ...noCheckoutArgs, remoteUrl, targetDir],
+    {
+      timeoutMs: 0,
+      env: cloneEnv,
+      onStderrLine: makeGitProgressEmitter(15, cloneRangeEnd, 'clone', onProgress),
+    }
+  );
 }
 
 export async function restoreWipSnapshot(
@@ -392,23 +436,76 @@ export async function restoreWipSnapshot(
   onProgress?: (step: string, detail?: ProgressDetail) => void
 ): Promise<void> {
   const localRestoreRef = 'refs/reposhelf/restore';
+  const streamEnv = { GIT_PROGRESS_DELAY: '0' };
+
   await execFileStream(
     'git',
     ['fetch', '--progress', 'origin', `${wipRef}:${localRestoreRef}`],
     {
       cwd: repoPath,
-      timeoutMs: 300_000,
-      onStderrLine: makeGitProgressEmitter(79, 85, 'wip', onProgress),
+      timeoutMs: 0,
+      env: streamEnv,
+      onStderrLine: makeGitProgressEmitter(35, 50, 'wip', onProgress),
     }
   );
 
   if (baseSha) {
-    await execFileAsync('git', ['checkout', '-B', baseBranch, baseSha], { cwd: repoPath });
-    await execFileAsync('git', ['read-tree', '--reset', '-u', localRestoreRef], { cwd: repoPath });
+    const hasBase = (
+      await tryExecFile('git', ['cat-file', '-e', `${baseSha}^{commit}`], { cwd: repoPath })
+    ).ok;
+    if (!hasBase) {
+      await execFileStream(
+        'git',
+        ['fetch', '--progress', 'origin', baseSha],
+        {
+          cwd: repoPath,
+          timeoutMs: 0,
+          env: streamEnv,
+          onStderrLine: makeGitProgressEmitter(45, 50, 'wip', onProgress),
+        }
+      );
+    }
+
+    if (baseBranch && baseBranch !== 'HEAD') {
+      await execFileAsync('git', ['update-ref', `refs/heads/${baseBranch}`, baseSha], { cwd: repoPath });
+      await execFileAsync('git', ['symbolic-ref', 'HEAD', `refs/heads/${baseBranch}`], { cwd: repoPath });
+    } else {
+      await execFileAsync('git', ['update-ref', '--no-deref', 'HEAD', baseSha], { cwd: repoPath });
+    }
+
+    onProgress?.('Downloading working-tree files from GitHub...', {
+      message: 'Downloading working-tree files from GitHub...',
+      percent: 50,
+      phase: 'wip',
+    });
+    await execFileStream(
+      'git',
+      ['read-tree', '--reset', '-u', localRestoreRef],
+      {
+        cwd: repoPath,
+        timeoutMs: 0,
+        env: streamEnv,
+        onStderrLine: makeGitProgressEmitter(50, 85, 'wip', onProgress),
+      }
+    );
     await execFileAsync('git', ['reset', '--mixed', baseSha], { cwd: repoPath });
   } else {
     // Unborn base repo: check out WIP tree then orphan-reset so files remain staged/untracked
-    await execFileAsync('git', ['checkout', '-B', baseBranch, localRestoreRef], { cwd: repoPath });
+    onProgress?.('Downloading working-tree files from GitHub...', {
+      message: 'Downloading working-tree files from GitHub...',
+      percent: 50,
+      phase: 'wip',
+    });
+    await execFileStream(
+      'git',
+      ['checkout', '--progress', '-B', baseBranch, localRestoreRef],
+      {
+        cwd: repoPath,
+        timeoutMs: 0,
+        env: streamEnv,
+        onStderrLine: makeGitProgressEmitter(50, 85, 'wip', onProgress),
+      }
+    );
   }
 
   // Strip temporary RepoShelf handoff files unless they were actually tracked in baseSha
@@ -426,17 +523,44 @@ export async function restoreWipSnapshot(
   await tryExecFile('git', ['update-ref', '-d', localRestoreRef], { cwd: repoPath });
 }
 
-export async function checkoutBranch(repoPath: string, branch: string, baseSha: string | null): Promise<void> {
+export async function checkoutBranch(
+  repoPath: string,
+  branch: string,
+  baseSha: string | null,
+  onProgress?: (step: string, detail?: ProgressDetail) => void
+): Promise<void> {
+  const streamEnv = { GIT_PROGRESS_DELAY: '0' };
+  onProgress?.(`Downloading working-tree files (${branch || 'HEAD'})...`, {
+    message: `Downloading working-tree files (${branch || 'HEAD'})...`,
+    percent: 45,
+    phase: 'checkout',
+  });
+
   if (!branch || branch === 'HEAD') {
     if (baseSha) {
-      await execFileAsync('git', ['checkout', baseSha], { cwd: repoPath });
+      await execFileStream('git', ['checkout', '--progress', baseSha], {
+        cwd: repoPath,
+        timeoutMs: 0,
+        env: streamEnv,
+        onStderrLine: makeGitProgressEmitter(45, 85, 'checkout', onProgress),
+      });
     }
     return;
   }
 
-  const checkoutExisting = await tryExecFile('git', ['checkout', branch], { cwd: repoPath });
+  const checkoutExisting = await tryExecFileStream('git', ['checkout', '--progress', branch], {
+    cwd: repoPath,
+    timeoutMs: 0,
+    env: streamEnv,
+    onStderrLine: makeGitProgressEmitter(45, 85, 'checkout', onProgress),
+  });
   if (!checkoutExisting.ok && baseSha) {
-    await execFileAsync('git', ['checkout', '-B', branch, baseSha], { cwd: repoPath });
+    await execFileStream('git', ['checkout', '--progress', '-B', branch, baseSha], {
+      cwd: repoPath,
+      timeoutMs: 0,
+      env: streamEnv,
+      onStderrLine: makeGitProgressEmitter(45, 85, 'checkout', onProgress),
+    });
   }
 }
 
