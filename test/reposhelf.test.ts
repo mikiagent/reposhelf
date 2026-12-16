@@ -552,3 +552,88 @@ test('11. private keys (.p8) auto-vault with 0600, safe caches (.godot/.vercel/d
   const p8Stat = await fs.stat(path.join(repoDir, 'AuthKey_TEST.p8'));
   assert.equal(p8Stat.mode & 0o777, 0o600);
 });
+
+test('12. nested agent worktree (.claude/worktrees/*) discovery, parent size deduplication, and shelve/wake', async () => {
+  const agentRoot = path.join(tempRoot, 'agent-wt-root');
+  await fs.mkdir(agentRoot, { recursive: true });
+  const bareDir = path.join(tempRoot, 'agent-parent.bare.git');
+  const parentDir = path.join(agentRoot, 'agent-parent');
+  await fs.mkdir(bareDir, { recursive: true });
+  await execFileAsync('git', ['init', '--bare', bareDir]);
+  await execFileAsync('git', ['clone', bareDir, parentDir]);
+  await git(parentDir, ['config', 'user.name', 'Test User']);
+  await git(parentDir, ['config', 'user.email', 'test@example.com']);
+  await git(parentDir, ['checkout', '-b', 'main']);
+  await fs.writeFile(path.join(parentDir, 'main.ts'), 'export const a = 1;\n');
+  await git(parentDir, ['add', '.']);
+  await git(parentDir, ['commit', '-m', 'init']);
+  await git(parentDir, ['push', '-u', 'origin', 'main']);
+
+  // Create nested agent worktree inside .claude/worktrees/agent-feat with a 512 KB file
+  const nestedWt = path.join(parentDir, '.claude', 'worktrees', 'agent-feat');
+  await fs.mkdir(path.dirname(nestedWt), { recursive: true });
+  await git(parentDir, ['worktree', 'add', '-b', 'feat/agent-work', nestedWt]);
+  await fs.writeFile(path.join(nestedWt, 'payload.bin'), Buffer.alloc(512 * 1024, 7));
+
+  const scan = await scanProjects({ roots: [agentRoot], includeCloud: false });
+  const parentProj = scan.projects.find((p) => p.localPath === parentDir);
+  const childProj = scan.projects.find((p) => p.localPath === nestedWt);
+  assert.ok(parentProj);
+  assert.ok(childProj);
+  assert.equal(childProj.name, 'agent-parent/agent-feat');
+  assert.equal(childProj.isWorktree, true);
+  assert.equal(childProj.isAgentWorktree, true);
+  assert.ok(childProj.sizeBytes >= 512 * 1024);
+  // Parent size must have child size subtracted (not double-counted)
+  assert.ok(parentProj.sizeBytes < childProj.sizeBytes);
+
+  // Shelve & wake nested agent worktree cleanly
+  const shelveRes = await executeShelve(nestedWt);
+  assert.ok(shelveRes.wipRef?.startsWith('refs/heads/dehydrated/feat-agent-work/'));
+  await executeWake(nestedWt);
+  const restoredBuf = await fs.readFile(path.join(nestedWt, 'payload.bin'));
+  assert.equal(restoredBuf.length, 512 * 1024);
+});
+
+test('13. large-file strategies (block, exclude, release planning) work cleanly without leaking >threshold files', async () => {
+  const { repoDir, bareDir } = await createTempRepoWithRemote('large-strategy');
+  await git(repoDir, ['remote', 'set-url', 'origin', 'https://github.com/mikiagent/example-large.git']);
+  await fs.writeFile(path.join(repoDir, 'big-video.mp4'), Buffer.alloc(2 * 1024 * 1024, 3));
+
+  // 1) block strategy blocks
+  const blockPlan = await planShelve(repoDir, { maxFileSizeMb: 1, largeFileStrategy: 'block' });
+  assert.equal(blockPlan.canProceed, false);
+  assert.ok(blockPlan.blockerKinds.includes('oversized'));
+
+  // 2) release strategy plans canProceed: true for GitHub repo
+  const releasePlan = await planShelve(repoDir, { maxFileSizeMb: 1, largeFileStrategy: 'release' });
+  assert.equal(releasePlan.canProceed, true);
+  assert.ok(releasePlan.warnings.some((w) => w.includes('GitHub Release')));
+
+  // 3) exclude strategy succeeds against bareDir and excludes big-video.mp4 from dehydrated tree + records in handoff
+  await git(repoDir, ['remote', 'set-url', 'origin', bareDir]);
+  const shelveRes = await executeShelve(repoDir, {
+    maxFileSizeMb: 1,
+    largeFileStrategy: 'exclude',
+  });
+  assert.deepEqual(shelveRes.excludedLargeFiles, ['big-video.mp4']);
+
+  const treeFiles = await execFileAsync('git', [
+    '--git-dir',
+    bareDir,
+    'ls-tree',
+    '-r',
+    '--name-only',
+    shelveRes.wipSha!,
+  ]);
+  assert.equal(treeFiles.stdout.split('\n').includes('big-video.mp4'), false);
+
+  const mdRes = await execFileAsync('git', [
+    '--git-dir',
+    bareDir,
+    'show',
+    `${shelveRes.wipSha}:REPOSHELF_HANDOFF.md`,
+  ]);
+  assert.ok(mdRes.stdout.includes('Excluded Large Files'));
+  assert.ok(mdRes.stdout.includes('big-video.mp4'));
+});

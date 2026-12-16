@@ -1,5 +1,15 @@
 export type RepoState = 'active' | 'dehydrated' | 'shelved' | 'cloud';
 
+export type LargeFileStrategy = 'block' | 'release' | 'exclude';
+
+export interface ReleaseAssetRecord {
+  relPath: string;
+  assetName: string;
+  tag: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
 export interface StubManifest {
   version: 1;
   name: string;
@@ -14,6 +24,8 @@ export interface StubManifest {
   isWorktree?: boolean;
   mainWorktreePath?: string | null;
   vaultedFiles: string[];
+  releaseAssets?: ReleaseAssetRecord[];
+  excludedLargeFiles?: string[];
   shelvedAt: string;
   hostname: string;
   previousSizeBytes: number;
@@ -55,6 +67,7 @@ export interface OversizedFileEntry {
 export interface GitInspection {
   isGitRepo: boolean;
   isWorktree: boolean;
+  isAgentWorktree?: boolean;
   mainWorktreePath: string | null;
   branch: string;
   headSha: string | null;
@@ -83,6 +96,7 @@ export interface ProjectInfo {
   state: RepoState;
   isGitRepo: boolean;
   isWorktree: boolean;
+  isAgentWorktree?: boolean;
   mainWorktreePath: string | null;
   starred: boolean;
   localPath: string | null;
@@ -144,6 +158,7 @@ export interface ShelvePlan {
   name: string;
   isGitRepo: boolean;
   isWorktree: boolean;
+  isAgentWorktree?: boolean;
   mainWorktreePath: string | null;
   repoKey: string;
   branch: string;
@@ -152,6 +167,7 @@ export interface ShelvePlan {
   githubRepo: string | null;
   gitAction: ShelveGitAction;
   targetDehydratedRef: string | null;
+  largeFileStrategy?: LargeFileStrategy;
   localSizeBytes: number;
   reclaimableArtifacts: ArtifactEntry[];
   vaultCandidates: IgnoredFileEntry[];
@@ -172,6 +188,7 @@ export interface ShelveOptions {
   isPublic?: boolean;
   wipOnly?: boolean;
   pushBranch?: boolean;
+  largeFileStrategy?: LargeFileStrategy;
   note?: string;
   maxFileSizeMb?: number;
   roots?: string[];
@@ -199,6 +216,8 @@ export interface HandoffManifest {
   recentCommits: Array<{ sha: string; date: string; subject: string }>;
   vaultedSecrets: string[];
   strippedArtifacts: string[];
+  releaseAssets?: ReleaseAssetRecord[];
+  excludedLargeFiles?: string[];
   installCommand: string | null;
 }
 
@@ -208,6 +227,8 @@ export interface ShelveResult {
   wipRef: string | null;
   wipSha: string | null;
   vaultSummary: VaultSummary | null;
+  releaseAssets?: ReleaseAssetRecord[];
+  excludedLargeFiles?: string[];
   freedBytes: number;
   stubPath: string | null;
 }
@@ -228,6 +249,7 @@ export interface WakeResult {
   restoredWip: boolean;
   cleanedRemoteWip: boolean;
   restoredVaultFiles: string[];
+  restoredReleaseAssets: string[];
   installedDeps: string | null;
   sizeBytes: number;
 }
@@ -285,6 +307,8 @@ export interface RegistryEntry {
   dehydratedRef?: string | null;
   wipRef: string | null;
   wipSha: string | null;
+  releaseAssets?: ReleaseAssetRecord[];
+  excludedLargeFiles?: string[];
   updatedAt: string;
   previousSizeBytes?: number;
 }

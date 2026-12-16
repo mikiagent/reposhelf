@@ -1,6 +1,13 @@
+import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { getGitHubCachePath, atomicWriteJson } from './config.js';
 import { execFileAsync, tryExecFile } from './exec.js';
+import type { OversizedFileEntry, ReleaseAssetRecord } from './types.js';
+
+export const RELEASE_SPILLOVER_TAG = 'reposhelf-assets';
 
 export interface GitHubRepoItem {
   name: string;
@@ -185,4 +192,154 @@ export async function browseGitHubPath(
     content,
     truncated,
   };
+}
+
+export function computeFileSha256(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fsSync.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+export async function ensureSpilloverRelease(
+  githubRepo: string,
+  targetRef?: string,
+  tag = RELEASE_SPILLOVER_TAG
+): Promise<void> {
+  const existing = await tryExecFile('gh', ['release', 'view', tag, '--repo', githubRepo]);
+  if (existing.ok) return;
+
+  const args = [
+    'release',
+    'create',
+    tag,
+    '--repo',
+    githubRepo,
+    '--title',
+    'RepoShelf Large File Spillover',
+    '--notes',
+    'Automated large-file spillover storage managed by RepoShelf (>95 MB files excluded from git history).',
+    '--prerelease',
+  ];
+  if (targetRef) {
+    args.push('--target', targetRef);
+  }
+  await execFileAsync('gh', args);
+}
+
+export async function uploadSpilloverAssets(
+  githubRepo: string,
+  repoPath: string,
+  files: OversizedFileEntry[],
+  options: { tag?: string; targetRef?: string } = {}
+): Promise<ReleaseAssetRecord[]> {
+  const tag = options.tag ?? RELEASE_SPILLOVER_TAG;
+  await ensureSpilloverRelease(githubRepo, options.targetRef, tag);
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'reposhelf-release-'));
+  const records: ReleaseAssetRecord[] = [];
+
+  try {
+    for (const file of files) {
+      const absPath = path.join(repoPath, file.relPath);
+      const sha256 = await computeFileSha256(absPath);
+      const safeBase = path.basename(file.relPath).replace(/[^a-zA-Z0-9._-]/g, '_');
+      const assetName = `${sha256.slice(0, 12)}__${safeBase}`;
+      const tmpAssetPath = path.join(tmpDir, assetName);
+
+      try {
+        await fs.link(absPath, tmpAssetPath);
+      } catch {
+        await fs.copyFile(absPath, tmpAssetPath);
+      }
+
+      await execFileAsync(
+        'gh',
+        ['release', 'upload', tag, tmpAssetPath, '--repo', githubRepo, '--clobber'],
+        { timeoutMs: 600_000 }
+      );
+
+      records.push({
+        relPath: file.relPath,
+        assetName,
+        tag,
+        sizeBytes: file.sizeBytes,
+        sha256,
+      });
+    }
+
+    // Verify all uploaded assets exist with expected byte sizes before returning
+    const viewRes = await execFileAsync('gh', [
+      'release',
+      'view',
+      tag,
+      '--repo',
+      githubRepo,
+      '--json',
+      'assets',
+    ]);
+    const parsed = JSON.parse(viewRes.stdout) as {
+      assets?: Array<{ name?: string; size?: number }>;
+    };
+    const assetMap = new Map<string, number>();
+    for (const a of parsed.assets ?? []) {
+      if (a.name && typeof a.size === 'number') {
+        assetMap.set(a.name, a.size);
+      }
+    }
+    for (const rec of records) {
+      const remoteSize = assetMap.get(rec.assetName);
+      if (remoteSize !== rec.sizeBytes) {
+        throw new Error(
+          `Release asset verification failed for ${rec.relPath} (${rec.assetName}): expected ${rec.sizeBytes} bytes, got ${remoteSize ?? 'missing'}`
+        );
+      }
+    }
+
+    return records;
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+export async function downloadSpilloverAssets(
+  githubRepo: string,
+  destRepoPath: string,
+  assets: ReleaseAssetRecord[]
+): Promise<string[]> {
+  const restored: string[] = [];
+  for (const asset of assets) {
+    const normalizedRel = path.normalize(asset.relPath).replace(/^(\.\.(\/|\\|$))+/, '');
+    const destPath = path.join(destRepoPath, normalizedRel);
+    await fs.mkdir(path.dirname(destPath), { recursive: true });
+
+    await execFileAsync(
+      'gh',
+      [
+        'release',
+        'download',
+        asset.tag,
+        '--repo',
+        githubRepo,
+        '--pattern',
+        asset.assetName,
+        '--output',
+        destPath,
+        '--clobber',
+      ],
+      { timeoutMs: 600_000 }
+    );
+
+    const actualSha = await computeFileSha256(destPath);
+    if (actualSha !== asset.sha256) {
+      throw new Error(
+        `Release asset SHA-256 mismatch for ${asset.relPath}: expected ${asset.sha256}, got ${actualSha}`
+      );
+    }
+    restored.push(normalizedRel);
+  }
+  return restored;
 }

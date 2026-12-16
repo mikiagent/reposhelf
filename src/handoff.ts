@@ -1,7 +1,7 @@
 import os from 'node:os';
 import { detectInstallCommand } from './artifacts.js';
 import { tryExecFile } from './exec.js';
-import type { HandoffManifest } from './types.js';
+import type { HandoffManifest, ReleaseAssetRecord } from './types.js';
 
 export const HANDOFF_MD_PATH = 'REPOSHELF_HANDOFF.md';
 export const HANDOFF_JSON_PATH = '.reposhelf/handoff.json';
@@ -19,6 +19,8 @@ export async function collectHandoffManifest(params: {
   dehydratedRef: string;
   vaultedFiles: string[];
   strippedArtifacts: string[];
+  releaseAssets?: ReleaseAssetRecord[];
+  excludedLargeFiles?: string[];
   note?: string;
 }): Promise<HandoffManifest> {
   const vaultSet = new Set(params.vaultedFiles);
@@ -110,6 +112,8 @@ export async function collectHandoffManifest(params: {
     recentCommits,
     vaultedSecrets: [...params.vaultedFiles],
     strippedArtifacts: [...params.strippedArtifacts],
+    releaseAssets: params.releaseAssets?.length ? [...params.releaseAssets] : undefined,
+    excludedLargeFiles: params.excludedLargeFiles?.length ? [...params.excludedLargeFiles] : undefined,
     installCommand: installCmd?.label ?? null,
   };
 }
@@ -220,6 +224,43 @@ export function renderHandoffMarkdown(m: HandoffManifest): string {
     if (m.installCommand) {
       lines.push(`Restore dependencies with:`, '', '```bash', m.installCommand, '```', '');
     }
+  }
+
+  if (m.releaseAssets && m.releaseAssets.length > 0) {
+    lines.push(
+      '### Large Files in GitHub Releases (>95 MB)',
+      '',
+      'Files exceeding GitHub Git limits were uploaded to GitHub Releases and excluded from this Git tree:',
+      ''
+    );
+    for (const a of m.releaseAssets) {
+      const mb = (a.sizeBytes / (1024 * 1024)).toFixed(1);
+      lines.push(`- \`${a.relPath}\` (${mb} MB) → tag \`${a.tag}\`, asset \`${a.assetName}\``);
+    }
+    if (m.githubRepo) {
+      lines.push('', 'Restore them manually with:', '', '```bash');
+      for (const a of m.releaseAssets) {
+        lines.push(
+          `gh release download ${a.tag} --repo ${m.githubRepo} --pattern "${a.assetName}" --output "${a.relPath}"`
+        );
+      }
+      lines.push('```', '');
+    } else {
+      lines.push('');
+    }
+  }
+
+  if (m.excludedLargeFiles && m.excludedLargeFiles.length > 0) {
+    lines.push(
+      '### Excluded Large Files (>95 MB, Not Uploaded)',
+      '',
+      'The following files exceeded 95 MB and were intentionally excluded from this snapshot:',
+      ''
+    );
+    for (const f of m.excludedLargeFiles) {
+      lines.push(`- \`${f}\``);
+    }
+    lines.push('');
   }
 
   lines.push(

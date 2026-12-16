@@ -139,6 +139,13 @@ export async function findRebuildableArtifacts(
       if (entry.name === '.git') continue;
 
       const relPath = relPrefix ? path.posix.join(relPrefix, entry.name) : entry.name;
+      if (
+        relPath === '.claude/worktrees' ||
+        relPath === '.ideafactory/worktrees' ||
+        relPath === '.worktrees'
+      ) {
+        continue;
+      }
       const absPath = path.join(currentDir, entry.name);
 
       if (isGitRepo) {

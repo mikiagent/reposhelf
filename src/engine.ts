@@ -44,9 +44,11 @@ import {
 } from './git.js';
 import {
   createGitHubRepo,
+  downloadSpilloverAssets,
   getGitHubRepo,
   isGhAvailable,
   listGitHubRepos,
+  uploadSpilloverAssets,
   type GitHubRepoItem,
 } from './github.js';
 import {
@@ -64,7 +66,9 @@ import type {
   DehydratePlan,
   DehydrateResult,
   IgnoredFileEntry,
+  LargeFileStrategy,
   ProjectInfo,
+  ReleaseAssetRecord,
   RepoState,
   ScanSummary,
   ShelveBlockerKind,
@@ -142,9 +146,69 @@ export async function resolveEffectiveRoots(overrideRoots?: string[]): Promise<s
   return defaults.map((d) => d.dir);
 }
 
+const AGENT_WORKTREE_CONTAINERS = [
+  '.claude/worktrees',
+  '.ideafactory/worktrees',
+  '.worktrees',
+];
+
 interface DiscoveredTarget {
   fullPath: string;
   kind: 'stub' | 'git' | 'non-git';
+  isAgentWorktree?: boolean;
+  displayNameOverride?: string;
+}
+
+async function discoverNestedAgentWorktrees(
+  parentRepoPath: string,
+  visitedDirs: Set<string>
+): Promise<DiscoveredTarget[]> {
+  const found: DiscoveredTarget[] = [];
+  const parentName = path.basename(parentRepoPath);
+
+  for (const relContainer of AGENT_WORKTREE_CONTAINERS) {
+    const containerPath = path.join(parentRepoPath, relContainer);
+    let entries;
+    try {
+      entries = await fs.readdir(containerPath, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      if (entry.name.startsWith('.')) continue;
+      const fullPath = path.join(containerPath, entry.name);
+      if (visitedDirs.has(fullPath)) continue;
+
+      const stub = await readStubManifest(fullPath);
+      if (stub && (await isStubDirectory(fullPath))) {
+        visitedDirs.add(fullPath);
+        found.push({
+          fullPath,
+          kind: 'stub',
+          isAgentWorktree: true,
+          displayNameOverride: `${parentName}/${entry.name}`,
+        });
+        continue;
+      }
+
+      try {
+        await fs.lstat(path.join(fullPath, '.git'));
+        visitedDirs.add(fullPath);
+        found.push({
+          fullPath,
+          kind: 'git',
+          isAgentWorktree: true,
+          displayNameOverride: `${parentName}/${entry.name}`,
+        });
+      } catch {
+        // not a worktree
+      }
+    }
+  }
+
+  return found;
 }
 
 async function discoverLocalTargets(
@@ -195,6 +259,8 @@ async function discoverLocalTargets(
       if (hasDotGit) {
         visitedDirs.add(fullPath);
         discovered.push({ fullPath, kind: 'git' });
+        const nested = await discoverNestedAgentWorktrees(fullPath, visitedDirs);
+        discovered.push(...nested);
         continue;
       }
 
@@ -255,7 +321,7 @@ export async function scanProjects(options: {
 
   const localProjects = await mapWithConcurrency(targets, 8, async (target): Promise<ProjectInfo | null> => {
     const fullPath = target.fullPath;
-    const displayName = formatDisplayName(fullPath);
+    const displayName = target.displayNameOverride ?? formatDisplayName(fullPath);
 
     if (target.kind === 'stub') {
       const stub = await readStubManifest(fullPath);
@@ -269,6 +335,7 @@ export async function scanProjects(options: {
         state: 'shelved',
         isGitRepo: true,
         isWorktree: Boolean(stub.isWorktree),
+        isAgentWorktree: Boolean(target.isAgentWorktree),
         mainWorktreePath: stub.mainWorktreePath ?? null,
         starred: false,
         localPath: fullPath,
@@ -357,6 +424,7 @@ export async function scanProjects(options: {
       state,
       isGitRepo: true,
       isWorktree: git.isWorktree,
+      isAgentWorktree: Boolean(target.isAgentWorktree),
       mainWorktreePath: git.mainWorktreePath,
       starred: false,
       localPath: fullPath,
@@ -377,12 +445,27 @@ export async function scanProjects(options: {
     };
   });
 
+  // Subtract nested child worktree sizes from parent repos so disk totals and pie slices never double-count
+  const validLocal = localProjects.filter((p): p is ProjectInfo => p !== null);
+  for (const parent of validLocal) {
+    if (!parent.localPath || parent.sizeBytes <= 0) continue;
+    const prefix = parent.localPath + path.sep;
+    let nestedBytes = 0;
+    for (const child of validLocal) {
+      if (child !== parent && child.localPath && child.localPath.startsWith(prefix)) {
+        nestedBytes += child.sizeBytes;
+      }
+    }
+    if (nestedBytes > 0) {
+      parent.sizeBytes = Math.max(0, parent.sizeBytes - nestedBytes);
+    }
+  }
+
   const projects: ProjectInfo[] = [];
   const seenRepoKeys = new Set<string>();
   const localGithubRepos = new Set<string>();
 
-  for (const p of localProjects) {
-    if (!p) continue;
+  for (const p of validLocal) {
     projects.push(p);
     seenRepoKeys.add(p.repoKey);
     if (p.githubRepo) {
@@ -697,6 +780,7 @@ export async function planShelve(
   const blockers: string[] = [];
   const blockerKinds: ShelveBlockerKind[] = [];
   const warnings: string[] = [];
+  const largeFileStrategy: LargeFileStrategy = options.largeFileStrategy ?? 'block';
 
   if (!git.remoteUrl && !options.createRepo) {
     blockers.push('No Git remote configured. Push to GitHub or pass --create-repo to create one.');
@@ -704,12 +788,33 @@ export async function planShelve(
   }
 
   if (oversizedFiles.length > 0) {
-    blockers.push(
-      `${oversizedFiles.length} file(s) exceed ${options.maxFileSizeMb ?? config.maxFileSizeMb} MB GitHub limit: ${oversizedFiles
-        .map((f) => f.relPath)
-        .join(', ')}`
-    );
-    blockerKinds.push('oversized');
+    if (largeFileStrategy === 'block') {
+      blockers.push(
+        `${oversizedFiles.length} file(s) exceed ${options.maxFileSizeMb ?? config.maxFileSizeMb} MB GitHub limit: ${oversizedFiles
+          .map((f) => f.relPath)
+          .join(', ')}`
+      );
+      blockerKinds.push('oversized');
+    } else if (largeFileStrategy === 'exclude') {
+      warnings.push(
+        `Will exclude ${oversizedFiles.length} file(s) over ${options.maxFileSizeMb ?? config.maxFileSizeMb} MB from snapshot.`
+      );
+    } else if (largeFileStrategy === 'release') {
+      const over2Gb = oversizedFiles.filter((f) => f.sizeBytes > 2 * 1024 * 1024 * 1024);
+      if (over2Gb.length > 0) {
+        blockers.push(
+          `${over2Gb.length} file(s) exceed GitHub Releases 2 GB limit: ${over2Gb.map((f) => f.relPath).join(', ')}`
+        );
+        blockerKinds.push('oversized');
+      } else if (!git.githubRepo && !options.createRepo) {
+        blockers.push('GitHub Releases spillover requires a GitHub repository.');
+        blockerKinds.push('no-remote');
+      } else {
+        warnings.push(
+          `Will upload ${oversizedFiles.length} file(s) over ${options.maxFileSizeMb ?? config.maxFileSizeMb} MB to GitHub Release reposhelf-assets.`
+        );
+      }
+    }
   }
 
   if (ignored.unaccountedIgnored.length > 0 && !options.force) {
@@ -753,6 +858,7 @@ export async function planShelve(
     githubRepo: git.githubRepo,
     gitAction,
     targetDehydratedRef,
+    largeFileStrategy,
     localSizeBytes,
     reclaimableArtifacts,
     vaultCandidates,
@@ -821,6 +927,29 @@ export async function executeShelve(
     vaultSummary = await packAndVerifyVault(repoKey, plan.targetPath, vaultRelPaths);
   }
 
+  const strategy: LargeFileStrategy = plan.largeFileStrategy ?? options.largeFileStrategy ?? 'block';
+  const oversizedRelPaths = plan.oversizedFiles.map((f) => f.relPath);
+  const excludePaths =
+    strategy === 'exclude' || strategy === 'release'
+      ? Array.from(new Set([...vaultRelPaths, ...oversizedRelPaths]))
+      : vaultRelPaths;
+  const excludedLargeFiles =
+    strategy === 'exclude' && oversizedRelPaths.length > 0 ? oversizedRelPaths : undefined;
+
+  let releaseAssets: ReleaseAssetRecord[] = [];
+  let uploadedReleaseBeforePush = false;
+  if (
+    strategy === 'release' &&
+    plan.oversizedFiles.length > 0 &&
+    githubRepo &&
+    plan.gitAction !== 'create-and-push'
+  ) {
+    releaseAssets = await uploadSpilloverAssets(githubRepo, plan.targetPath, plan.oversizedFiles, {
+      targetRef: plan.branch,
+    });
+    uploadedReleaseBeforePush = true;
+  }
+
   // 2. Push & verify remote SHA BEFORE deleting local files
   let wipRef: string | null = null;
   let wipSha: string | null = null;
@@ -840,10 +969,12 @@ export async function executeShelve(
       dehydratedRef: refName,
       vaultedFiles: vaultRelPaths,
       strippedArtifacts: plan.reclaimableArtifacts.map((a) => a.relPath),
+      releaseAssets,
+      excludedLargeFiles,
       note: options.note,
     });
     return createAndPushWipSnapshot(plan.targetPath, remote, plan.branch, headSha, {
-      excludePaths: vaultRelPaths,
+      excludePaths,
       refName,
       injectFiles: [
         { path: HANDOFF_MD_PATH, content: renderHandoffMarkdown(handoff) },
@@ -899,6 +1030,17 @@ export async function executeShelve(
     }
   }
 
+  if (
+    strategy === 'release' &&
+    plan.oversizedFiles.length > 0 &&
+    githubRepo &&
+    !uploadedReleaseBeforePush
+  ) {
+    releaseAssets = await uploadSpilloverAssets(githubRepo, plan.targetPath, plan.oversizedFiles, {
+      targetRef: wipSha ?? plan.branch,
+    });
+  }
+
   // 3. Safely remove local contents and leave lightweight stub (or delete directory)
   let stubPath: string | null = null;
   if (plan.willCreateStub) {
@@ -920,6 +1062,8 @@ export async function executeShelve(
       isWorktree: plan.isWorktree,
       mainWorktreePath: plan.mainWorktreePath,
       vaultedFiles: vaultSummary ? vaultSummary.files.map((f) => f.relPath) : [],
+      releaseAssets: releaseAssets.length > 0 ? releaseAssets : undefined,
+      excludedLargeFiles,
       shelvedAt: new Date().toISOString(),
       hostname: os.hostname(),
       previousSizeBytes: plan.localSizeBytes,
@@ -949,6 +1093,8 @@ export async function executeShelve(
     dehydratedRef: wipRef,
     wipRef,
     wipSha,
+    releaseAssets: releaseAssets.length > 0 ? releaseAssets : undefined,
+    excludedLargeFiles,
     updatedAt: new Date().toISOString(),
     previousSizeBytes: plan.localSizeBytes,
   });
@@ -959,6 +1105,8 @@ export async function executeShelve(
     wipRef,
     wipSha,
     vaultSummary,
+    releaseAssets: releaseAssets.length > 0 ? releaseAssets : undefined,
+    excludedLargeFiles,
     freedBytes: plan.localSizeBytes,
     stubPath,
   };
@@ -977,6 +1125,7 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
   let branch = 'main';
   let baseSha: string | null = null;
   let wipRef: string | null = null;
+  let releaseAssets: ReleaseAssetRecord[] = [];
 
   // 1. Check if target is a local stub directory
   const maybeLocal = path.resolve(target);
@@ -1002,6 +1151,7 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
     branch = stub.branch;
     baseSha = stub.baseSha;
     wipRef = stub.dehydratedRef ?? stub.wipRef;
+    releaseAssets = stub.releaseAssets ?? [];
   } else {
     // 2. Search registry by name, repoKey, or githubRepo
     const lowerTarget = target.toLowerCase();
@@ -1019,6 +1169,7 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
       branch = regMatch.branch ?? 'main';
       baseSha = regMatch.baseSha;
       wipRef = regMatch.dehydratedRef ?? regMatch.wipRef;
+      releaseAssets = regMatch.releaseAssets ?? [];
       if (!destPath) {
         destPath = regMatch.localPath ?? path.join(roots[0], name);
       }
@@ -1078,6 +1229,10 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
     }
 
     const restoredVaultFiles = await restoreVault(repoKey, stagingDir);
+    const restoredReleaseAssets =
+      releaseAssets.length > 0 && githubRepo
+        ? await downloadSpilloverAssets(githubRepo, stagingDir, releaseAssets)
+        : [];
 
     if (replacingStub) {
       await fs.rm(path.join(destPath, STUB_FILE_NAME), { force: true });
@@ -1124,6 +1279,7 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
       restoredWip,
       cleanedRemoteWip,
       restoredVaultFiles,
+      restoredReleaseAssets,
       installedDeps,
       sizeBytes,
     };
@@ -1142,6 +1298,7 @@ export async function planBatchShelve(options: {
   roots?: string[];
   createRepo?: boolean;
   force?: boolean;
+  largeFileStrategy?: LargeFileStrategy;
   includeNonGit?: boolean;
 }): Promise<BatchShelvePlan> {
   const scan = await scanProjects({
@@ -1162,6 +1319,7 @@ export async function planBatchShelve(options: {
     const plan = await planShelve(p.localPath!, {
       createRepo: options.createRepo,
       force: options.force,
+      largeFileStrategy: options.largeFileStrategy,
       roots: options.roots,
     });
     return {
@@ -1193,6 +1351,7 @@ export async function executeBatchShelve(options: {
   roots?: string[];
   createRepo?: boolean;
   force?: boolean;
+  largeFileStrategy?: LargeFileStrategy;
   note?: string;
   includeNonGit?: boolean;
 }): Promise<BatchShelveResult> {
@@ -1222,6 +1381,7 @@ export async function executeBatchShelve(options: {
       const res = await executeShelve(item.localPath, {
         createRepo: options.createRepo,
         force: options.force,
+        largeFileStrategy: options.largeFileStrategy,
         note: options.note,
         roots: options.roots,
       });

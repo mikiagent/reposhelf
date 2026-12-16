@@ -989,7 +989,7 @@ export function renderDashboardHtml(sessionToken: string): string {
       }
     }
 
-    async function renderBatchModal(opts = { scope: 'unstarred', createRepo: false, force: false, note: '' }) {
+    async function renderBatchModal(opts = { scope: 'unstarred', createRepo: true, force: false, largeFileStrategy: 'block', note: '' }) {
       openModal('Batch Offload to GitHub', '<p style="color:var(--muted)">Running dry-run preflight across local branches…</p>', [
         { label: 'Cancel', onClick: closeModal }
       ]);
@@ -997,7 +997,8 @@ export function renderDashboardHtml(sessionToken: string): string {
       const plan = await apiPost('/api/shelve/batch/plan', {
         scope: opts.scope,
         createRepo: opts.createRepo,
-        force: opts.force
+        force: opts.force,
+        largeFileStrategy: opts.largeFileStrategy
       });
 
       const readyGroup = [];
@@ -1032,10 +1033,20 @@ export function renderDashboardHtml(sessionToken: string): string {
           let detail = '';
           let badge = '<span class="batch-status-ready">READY</span>';
           if (kind === 'ready') {
+            const newRepoTag = item.plan.gitAction === 'create-and-push'
+              ? ' · <span style="color:var(--cyan);font-weight:600;">NEW PRIVATE REPO</span>'
+              : '';
             const vaultTag = item.plan.vaultCandidates.length
               ? ' · 🔐 ' + item.plan.vaultCandidates.length + ' vaulted'
               : '';
-            detail = esc(item.plan.targetDehydratedRef || item.plan.gitAction) + vaultTag;
+            const largeTag = item.plan.oversizedFiles.length
+              ? (opts.largeFileStrategy === 'release'
+                  ? ' · 📦 ' + item.plan.oversizedFiles.length + ' → GitHub Release'
+                  : opts.largeFileStrategy === 'exclude'
+                    ? ' · ✂️ ' + item.plan.oversizedFiles.length + ' large excluded'
+                    : '')
+              : '';
+            detail = esc(item.plan.targetDehydratedRef || item.plan.gitAction) + newRepoTag + vaultTag + largeTag;
           } else if (kind === 'no-remote') {
             badge = '<span class="batch-status-blocked" style="color:var(--cyan)">NEEDS REPO</span>';
             detail = 'No GitHub remote configured yet';
@@ -1089,7 +1100,15 @@ export function renderDashboardHtml(sessionToken: string): string {
           '<label for="batchNoteInput" style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px;">Shared handoff note for AI agents (written to <code>REPOSHELF_HANDOFF.md</code> on every offloaded branch)</label>' +
           '<input type="text" id="batchNoteInput" value="' + esc(opts.note || '') + '" placeholder="e.g. Offloading inactive branches; pick up from REPOSHELF_HANDOFF.md" style="width:100%;" />' +
         '</div>' +
-        '<label class="check-row"><input type="checkbox" id="batchCreateRepo" ' + (opts.createRepo ? 'checked' : '') + ' /> Auto-create private GitHub repos for local-only repos</label>' +
+        '<div style="margin:10px 0 6px;">' +
+          '<label for="batchLargeStrategy" style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px;">Large files (&gt;95 MB)</label>' +
+          '<select id="batchLargeStrategy" style="width:100%;">' +
+            '<option value="block" ' + (opts.largeFileStrategy === 'block' ? 'selected' : '') + '>Block &gt;95 MB files (safest)</option>' +
+            '<option value="release" ' + (opts.largeFileStrategy === 'release' ? 'selected' : '') + '>Upload &gt;95 MB files to GitHub Release (up to 2 GB/file)</option>' +
+            '<option value="exclude" ' + (opts.largeFileStrategy === 'exclude' ? 'selected' : '') + '>Exclude &amp; discard &gt;95 MB scratch files</option>' +
+          '</select>' +
+        '</div>' +
+        '<label class="check-row"><input type="checkbox" id="batchCreateRepo" ' + (opts.createRepo ? 'checked' : '') + ' /> Auto-create private GitHub repos for local-only repos (private by default)</label>' +
         '<label class="check-row"><input type="checkbox" id="batchForce" ' + (opts.force ? 'checked' : '') + ' /> Discard unaccounted ignored files (e.g. local SQLite/assets)</label>';
 
       openModal('Batch Offload to GitHub', body, [
@@ -1109,6 +1128,7 @@ export function renderDashboardHtml(sessionToken: string): string {
                 scope: opts.scope,
                 createRepo: opts.createRepo,
                 force: opts.force,
+                largeFileStrategy: opts.largeFileStrategy,
                 note: noteVal || undefined
               });
               closeModal();
@@ -1130,6 +1150,10 @@ export function renderDashboardHtml(sessionToken: string): string {
           const noteVal = document.getElementById('batchNoteInput')?.value || '';
           renderBatchModal({ ...opts, scope: t.dataset.scope, note: noteVal });
         });
+      });
+      document.getElementById('batchLargeStrategy').addEventListener('change', (e) => {
+        const noteVal = document.getElementById('batchNoteInput')?.value || '';
+        renderBatchModal({ ...opts, largeFileStrategy: e.target.value, note: noteVal });
       });
       document.getElementById('batchCreateRepo').addEventListener('change', (e) => {
         const noteVal = document.getElementById('batchNoteInput')?.value || '';
@@ -1181,11 +1205,12 @@ export function renderDashboardHtml(sessionToken: string): string {
       }
     }
 
-    async function renderShelveModal(p, opts = { createRepo: false, force: false }) {
+    async function renderShelveModal(p, opts = { createRepo: true, force: false, largeFileStrategy: 'block' }) {
       const plan = await apiPost('/api/shelve/plan', {
         target: p.localPath,
         createRepo: opts.createRepo,
-        force: opts.force
+        force: opts.force,
+        largeFileStrategy: opts.largeFileStrategy
       });
 
       const ignoredHtml = plan.unaccountedIgnored.length
@@ -1215,8 +1240,19 @@ export function renderDashboardHtml(sessionToken: string): string {
         ? '<p style="color:var(--yellow);font-size:13px;"><strong>Needs Review:</strong><br>' + friendlyBlockers.map(esc).join('<br>') + '</p>'
         : '';
 
+      const largeStrategyOpt = plan.oversizedFiles.length > 0
+        ? '<div style="margin:10px 0 6px;">' +
+            '<label for="optLargeStrategy" style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px;">Large files (&gt;95 MB)</label>' +
+            '<select id="optLargeStrategy" style="width:100%;">' +
+              '<option value="block" ' + (opts.largeFileStrategy === 'block' ? 'selected' : '') + '>Block &gt;95 MB files (safest)</option>' +
+              '<option value="release" ' + (opts.largeFileStrategy === 'release' ? 'selected' : '') + '>Upload &gt;95 MB files to GitHub Release (up to 2 GB/file)</option>' +
+              '<option value="exclude" ' + (opts.largeFileStrategy === 'exclude' ? 'selected' : '') + '>Exclude &amp; discard &gt;95 MB scratch files</option>' +
+            '</select>' +
+          '</div>'
+        : '';
+
       const createRepoOpt = (!plan.remoteUrl || !plan.isGitRepo)
-        ? '<label class="check-row"><input type="checkbox" id="optCreateRepo" ' + (opts.createRepo ? 'checked' : '') + ' /> Initialize Git &amp; create a private GitHub repo</label>'
+        ? '<label class="check-row"><input type="checkbox" id="optCreateRepo" ' + (opts.createRepo ? 'checked' : '') + ' /> Initialize Git &amp; create a private GitHub repo (private by default)</label>'
         : '';
 
       const forceOpt = plan.unaccountedIgnored.length > 0
@@ -1241,7 +1277,7 @@ export function renderDashboardHtml(sessionToken: string): string {
         targetRefHtml +
         '<p><strong>Vault Secrets:</strong> ' + (plan.vaultCandidates.length ? plan.vaultCandidates.map(f => esc(f.relPath)).join(', ') : 'none') + '</p>' +
         '<p><strong>Stub:</strong> ' + (plan.willCreateStub ? 'Leave .reposhelf.json stub' : 'Remove folder completely') + '</p>' +
-        ignoredHtml + oversizedHtml + noteOpt + createRepoOpt + forceOpt + blockersHtml;
+        ignoredHtml + oversizedHtml + largeStrategyOpt + noteOpt + createRepoOpt + forceOpt + blockersHtml;
 
       openModal('Shelve ' + p.name, body, [
         { label: 'Cancel', onClick: closeModal },
@@ -1260,6 +1296,7 @@ export function renderDashboardHtml(sessionToken: string): string {
                 target: p.localPath,
                 createRepo: opts.createRepo,
                 force: opts.force,
+                largeFileStrategy: opts.largeFileStrategy,
                 note: noteVal || undefined
               });
               closeModal();
@@ -1273,6 +1310,10 @@ export function renderDashboardHtml(sessionToken: string): string {
         }
       ]);
 
+      const lsEl = document.getElementById('optLargeStrategy');
+      if (lsEl) {
+        lsEl.onchange = () => renderShelveModal(p, { ...opts, largeFileStrategy: lsEl.value });
+      }
       const crEl = document.getElementById('optCreateRepo');
       if (crEl) {
         crEl.onchange = () => renderShelveModal(p, { ...opts, createRepo: crEl.checked });
@@ -1285,7 +1326,7 @@ export function renderDashboardHtml(sessionToken: string): string {
 
     async function handleShelve(p) {
       try {
-        await renderShelveModal(p, { createRepo: false, force: false });
+        await renderShelveModal(p, { createRepo: true, force: false, largeFileStrategy: 'block' });
       } catch (err) {
         showBanner('Shelve plan error: ' + err.message, 'error');
       }
@@ -1409,7 +1450,9 @@ export function renderDashboardHtml(sessionToken: string): string {
         const ghLinkHtml = p.githubRepo
           ? '<a class="gh-link" href="https://github.com/' + esc(p.githubRepo) + '" target="_blank" rel="noreferrer">↗</a>'
           : '';
-        const wtPill = p.isWorktree ? '<span class="pill wt">WORKTREE</span>' : '';
+        const wtPill = p.isAgentWorktree
+          ? '<span class="pill wt">AGENT WT</span>'
+          : (p.isWorktree ? '<span class="pill wt">WORKTREE</span>' : '');
         const noGitPill = !p.isGitRepo ? '<span class="pill">NO GIT</span>' : '';
 
         row.innerHTML =

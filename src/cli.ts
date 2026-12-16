@@ -19,7 +19,7 @@ import { browseGitHubPath, getGhAuthUser, isGhAvailable } from './github.js';
 import { startUiServer } from './ui/server.js';
 import { deleteVault, inspectVault, isKeychainBacked, listVaults } from './vault.js';
 
-const VERSION = '0.5.1';
+const VERSION = '0.6.0';
 
 interface ParsedArgs {
   positional: string[];
@@ -88,8 +88,10 @@ ${c('bold', 'COMMON OPTIONS')}
   --dry-run                  Preview changes without deleting or pushing anything
   --force                    Discard unaccounted ignored files during shelve
   --no-stub                  Remove folder completely instead of leaving a .reposhelf.json stub
-  --create-repo              Create a private GitHub repo if project has no remote
-  --public                   Use with --create-repo to create a public GitHub repo
+  --no-create-repo           Do not auto-create a private GitHub repo for local-only projects
+  --public                   Create a public GitHub repo instead of private when auto-creating
+  --spillover-releases       Upload >95 MB files to GitHub Release (up to 2 GB/file) on shelve
+  --exclude-large            Exclude and discard >95 MB files instead of blocking shelve
   --install                  Auto-run package manager install after wake
   --full                     Perform a full clone instead of --filter=blob:none on wake
   --push-branch              Push clean unpushed commits directly to branch instead of dehydrated/
@@ -250,12 +252,23 @@ async function cmdShelve(args: ParsedArgs): Promise<void> {
 
   if (batchScope) {
     const dryRun = Boolean(args.flags['dry-run']);
-    const createRepo = Boolean(args.flags['create-repo']);
+    const createRepo = !args.flags['no-create-repo'];
     const force = Boolean(args.flags.force);
+    const largeFileStrategy = args.flags['spillover-releases']
+      ? 'release'
+      : args.flags['exclude-large']
+        ? 'exclude'
+        : 'block';
     const note = typeof args.flags.note === 'string' ? args.flags.note : undefined;
 
     if (dryRun) {
-      const plan = await planBatchShelve({ scope: batchScope, roots: rootFlag, createRepo, force });
+      const plan = await planBatchShelve({
+        scope: batchScope,
+        roots: rootFlag,
+        createRepo,
+        force,
+        largeFileStrategy,
+      });
       if (args.flags.json) {
         console.log(JSON.stringify(plan, null, 2));
         return;
@@ -278,6 +291,7 @@ async function cmdShelve(args: ParsedArgs): Promise<void> {
       roots: rootFlag,
       createRepo,
       force,
+      largeFileStrategy,
       note,
     });
     if (args.flags.json) {
@@ -306,10 +320,15 @@ async function cmdShelve(args: ParsedArgs): Promise<void> {
     dryRun: Boolean(args.flags['dry-run']),
     force: Boolean(args.flags.force),
     noStub: Boolean(args.flags['no-stub']),
-    createRepo: Boolean(args.flags['create-repo']),
+    createRepo: !args.flags['no-create-repo'],
     isPublic: Boolean(args.flags.public),
     wipOnly: Boolean(args.flags['wip-only']),
     pushBranch: Boolean(args.flags['push-branch']),
+    largeFileStrategy: (args.flags['spillover-releases']
+      ? 'release'
+      : args.flags['exclude-large']
+        ? 'exclude'
+        : 'block') as 'block' | 'release' | 'exclude',
     note: typeof args.flags.note === 'string' ? args.flags.note : undefined,
     roots: rootFlag,
   };
@@ -387,6 +406,9 @@ async function cmdWake(args: ParsedArgs): Promise<void> {
   }
   if (res.restoredVaultFiles.length > 0) {
     console.log(`  Vault:    Restored ${res.restoredVaultFiles.join(', ')}`);
+  }
+  if (res.restoredReleaseAssets.length > 0) {
+    console.log(`  Assets:   Restored ${res.restoredReleaseAssets.join(', ')} from GitHub Releases`);
   }
   if (res.installedDeps) {
     console.log(`  Deps:     Installed via ${res.installedDeps}`);

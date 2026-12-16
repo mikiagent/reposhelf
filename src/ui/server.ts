@@ -12,7 +12,11 @@ import {
   planShelve,
   scanProjects,
 } from '../engine.js';
-import type { BatchOffloadScope } from '../types.js';
+import type { BatchOffloadScope, LargeFileStrategy } from '../types.js';
+
+function parseLargeFileStrategy(val: unknown): LargeFileStrategy {
+  return val === 'release' || val === 'exclude' ? val : 'block';
+}
 import { browseGitHubPath } from '../github.js';
 import { listVaults } from '../vault.js';
 import { renderDashboardHtml } from './html.js';
@@ -157,6 +161,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
             scope,
             createRepo: Boolean(body.createRepo),
             force: Boolean(body.force),
+            largeFileStrategy: parseLargeFileStrategy(body.largeFileStrategy),
             roots: activeRoots,
           });
           sendJson(res, 200, result);
@@ -174,6 +179,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
             targets,
             createRepo: Boolean(body.createRepo),
             force: Boolean(body.force),
+            largeFileStrategy: parseLargeFileStrategy(body.largeFileStrategy),
             note,
             roots: activeRoots,
           });
@@ -217,6 +223,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
             createRepo: Boolean(body.createRepo),
             noStub: Boolean(body.noStub),
             force: Boolean(body.force),
+            largeFileStrategy: parseLargeFileStrategy(body.largeFileStrategy),
             roots: activeRoots,
           });
           sendJson(res, 200, plan);
@@ -233,6 +240,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
             force: Boolean(body.force),
             createRepo: Boolean(body.createRepo),
             noStub: Boolean(body.noStub),
+            largeFileStrategy: parseLargeFileStrategy(body.largeFileStrategy),
             note: typeof body.note === 'string' && body.note.trim() ? body.note.trim() : undefined,
             roots: activeRoots,
           });
