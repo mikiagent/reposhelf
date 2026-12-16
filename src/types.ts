@@ -129,6 +129,7 @@ export interface ScanSummary {
   };
   roots: string[];
   disk: SystemDiskInfo | null;
+  acceleratedBy?: 'rust' | 'node';
   ghAvailable: boolean;
   ghUser: string | null;
 }
@@ -192,6 +193,7 @@ export interface ShelveOptions {
   note?: string;
   maxFileSizeMb?: number;
   roots?: string[];
+  onProgress?: (step: string) => void;
 }
 
 export interface HandoffManifest {
@@ -239,6 +241,7 @@ export interface WakeOptions {
   fullClone?: boolean;
   keepWip?: boolean;
   roots?: string[];
+  onProgress?: (step: string) => void;
 }
 
 export interface WakeResult {

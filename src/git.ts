@@ -27,9 +27,28 @@ export async function isGitRepository(dirPath: string): Promise<boolean> {
   return res.ok && res.stdout.trim() === 'true';
 }
 
-export async function inspectGitRepo(repoPath: string): Promise<GitInspection> {
-  const inside = await isGitRepository(repoPath);
-  if (!inside) {
+export interface GitInspectHints {
+  isWorktree?: boolean;
+  mainWorktreePath?: string | null;
+  remoteUrl?: string | null;
+}
+
+export async function inspectGitRepo(
+  repoPath: string,
+  hints?: GitInspectHints
+): Promise<GitInspection> {
+  let isWorktree = hints?.isWorktree ?? false;
+  let mainWorktreePath = hints?.mainWorktreePath ?? null;
+  let remoteName: string | null = hints?.remoteUrl ? 'origin' : null;
+  let remoteUrl: string | null = hints?.remoteUrl ?? null;
+
+  // Single git call: porcelain=v2 --branch gives branch, HEAD SHA, ahead/behind, and status
+  const statusRes = await tryExecFile(
+    'git',
+    ['status', '--porcelain=v2', '--branch', '-uall'],
+    { cwd: repoPath }
+  );
+  if (!statusRes.ok) {
     return {
       isGitRepo: false,
       isWorktree: false,
@@ -48,85 +67,82 @@ export async function inspectGitRepo(repoPath: string): Promise<GitInspection> {
     };
   }
 
-  // Linked worktree detection
-  const [gitDirRes, commonDirRes] = await Promise.all([
-    tryExecFile('git', ['rev-parse', '--git-dir'], { cwd: repoPath }),
-    tryExecFile('git', ['rev-parse', '--git-common-dir'], { cwd: repoPath }),
-  ]);
-  const resolvedGitDir = gitDirRes.ok ? path.resolve(repoPath, gitDirRes.stdout.trim()) : '';
-  const resolvedCommonDir = commonDirRes.ok ? path.resolve(repoPath, commonDirRes.stdout.trim()) : '';
-  const isWorktree = Boolean(resolvedGitDir && resolvedCommonDir && resolvedGitDir !== resolvedCommonDir);
-  const mainWorktreePath =
-    isWorktree && path.basename(resolvedCommonDir) === '.git'
-      ? path.dirname(resolvedCommonDir)
-      : null;
-
-  // Branch name (works even on unborn HEAD)
-  const symRef = await tryExecFile('git', ['symbolic-ref', '--short', 'HEAD'], { cwd: repoPath });
-  let branch = symRef.ok ? symRef.stdout.trim() : '';
-  if (!branch) {
-    const revBranch = await tryExecFile('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoPath });
-    branch = revBranch.ok ? revBranch.stdout.trim() : 'HEAD';
-  }
-
-  // HEAD SHA
-  const headRes = await tryExecFile('git', ['rev-parse', 'HEAD'], { cwd: repoPath });
-  const headSha = headRes.ok ? headRes.stdout.trim() : null;
-
-  // Remote
-  let remoteName: string | null = null;
-  let remoteUrl: string | null = null;
-  const originRes = await tryExecFile('git', ['remote', 'get-url', 'origin'], { cwd: repoPath });
-  if (originRes.ok && originRes.stdout.trim()) {
-    remoteName = 'origin';
-    remoteUrl = originRes.stdout.trim();
-  } else {
-    const remotesRes = await tryExecFile('git', ['remote'], { cwd: repoPath });
-    const firstRemote = remotesRes.ok ? remotesRes.stdout.trim().split('\n')[0]?.trim() : '';
-    if (firstRemote) {
-      const urlRes = await tryExecFile('git', ['remote', 'get-url', firstRemote], { cwd: repoPath });
-      if (urlRes.ok && urlRes.stdout.trim()) {
-        remoteName = firstRemote;
-        remoteUrl = urlRes.stdout.trim();
-      }
-    }
-  }
-
-  // Status
-  const statusRes = await tryExecFile('git', ['status', '--porcelain=v1', '-uall'], { cwd: repoPath });
+  let branch = 'main';
+  let headSha: string | null = null;
+  let hasUpstream = false;
+  let unpushedCount = 0;
   let stagedCount = 0;
   let modifiedCount = 0;
   let untrackedCount = 0;
-  if (statusRes.ok && statusRes.stdout) {
-    for (const line of statusRes.stdout.split('\n')) {
-      if (!line) continue;
-      if (line.startsWith('??')) {
-        untrackedCount += 1;
-      } else {
-        const x = line[0];
-        const y = line[1];
-        if (x && x !== ' ') stagedCount += 1;
-        if (y && y !== ' ') modifiedCount += 1;
+
+  for (const line of statusRes.stdout.split('\n')) {
+    if (!line) continue;
+    if (line.startsWith('# branch.oid ')) {
+      const oid = line.slice('# branch.oid '.length).trim();
+      headSha = oid === '(initial)' ? null : oid;
+    } else if (line.startsWith('# branch.head ')) {
+      const head = line.slice('# branch.head '.length).trim();
+      branch = head === '(detached)' ? 'HEAD' : head || 'main';
+    } else if (line.startsWith('# branch.ab ')) {
+      hasUpstream = true;
+      const m = line.match(/\+(\d+)/);
+      unpushedCount = m ? Number.parseInt(m[1], 10) || 0 : 0;
+    } else if (line.startsWith('? ')) {
+      untrackedCount += 1;
+    } else if (line.startsWith('1 ') || line.startsWith('2 ')) {
+      const xy = line.slice(2, 4);
+      if (xy[0] && xy[0] !== '.') stagedCount += 1;
+      if (xy[1] && xy[1] !== '.') modifiedCount += 1;
+    } else if (line.startsWith('u ')) {
+      stagedCount += 1;
+      modifiedCount += 1;
+    }
+  }
+
+  // Only inspect worktree/remote via git if hints were not provided by Rust
+  if (hints === undefined) {
+    const [gitDirRes, commonDirRes, originRes] = await Promise.all([
+      tryExecFile('git', ['rev-parse', '--git-dir'], { cwd: repoPath }),
+      tryExecFile('git', ['rev-parse', '--git-common-dir'], { cwd: repoPath }),
+      tryExecFile('git', ['remote', 'get-url', 'origin'], { cwd: repoPath }),
+    ]);
+    const resolvedGitDir = gitDirRes.ok ? path.resolve(repoPath, gitDirRes.stdout.trim()) : '';
+    const resolvedCommonDir = commonDirRes.ok ? path.resolve(repoPath, commonDirRes.stdout.trim()) : '';
+    isWorktree = Boolean(resolvedGitDir && resolvedCommonDir && resolvedGitDir !== resolvedCommonDir);
+    mainWorktreePath =
+      isWorktree && path.basename(resolvedCommonDir) === '.git'
+        ? path.dirname(resolvedCommonDir)
+        : null;
+
+    if (originRes.ok && originRes.stdout.trim()) {
+      remoteName = 'origin';
+      remoteUrl = originRes.stdout.trim();
+    } else {
+      const remotesRes = await tryExecFile('git', ['remote'], { cwd: repoPath });
+      const firstRemote = remotesRes.ok ? remotesRes.stdout.trim().split('\n')[0]?.trim() : '';
+      if (firstRemote) {
+        const urlRes = await tryExecFile('git', ['remote', 'get-url', firstRemote], { cwd: repoPath });
+        if (urlRes.ok && urlRes.stdout.trim()) {
+          remoteName = firstRemote;
+          remoteUrl = urlRes.stdout.trim();
+        }
       }
     }
   }
 
-  // Unpushed commits
-  let unpushedCount = 0;
   let isHeadOnRemote = false;
-  if (headSha && remoteName) {
-    const upstreamCount = await tryExecFile('git', ['rev-list', '--count', '@{u}..HEAD'], { cwd: repoPath });
-    if (upstreamCount.ok) {
-      unpushedCount = Number.parseInt(upstreamCount.stdout.trim(), 10) || 0;
+  if (headSha && remoteUrl) {
+    if (hasUpstream) {
       isHeadOnRemote = unpushedCount === 0;
     } else {
-      const remoteContains = await tryExecFile('git', ['branch', '-r', '--contains', headSha], { cwd: repoPath });
+      const remoteContains = await tryExecFile('git', ['branch', '-r', '--contains', headSha], {
+        cwd: repoPath,
+      });
       if (remoteContains.ok && remoteContains.stdout.trim().length > 0) {
         isHeadOnRemote = true;
         unpushedCount = 0;
       } else {
-        const totalCommits = await tryExecFile('git', ['rev-list', '--count', 'HEAD'], { cwd: repoPath });
-        unpushedCount = totalCommits.ok ? Number.parseInt(totalCommits.stdout.trim(), 10) || 1 : 1;
+        unpushedCount = 1;
       }
     }
   }
@@ -135,7 +151,7 @@ export async function inspectGitRepo(repoPath: string): Promise<GitInspection> {
     isGitRepo: true,
     isWorktree,
     mainWorktreePath,
-    branch: branch || 'main',
+    branch,
     headSha,
     remoteName,
     remoteUrl,

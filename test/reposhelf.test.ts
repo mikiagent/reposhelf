@@ -14,6 +14,7 @@ import {
   scanProjects,
 } from '../src/engine.js';
 import { execFileAsync } from '../src/exec.js';
+import { isRustAccelerated } from '../src/native.js';
 import { startUiServer } from '../src/ui/server.js';
 import { inspectVault, packAndVerifyVault, restoreVault } from '../src/vault.js';
 
@@ -636,4 +637,61 @@ test('13. large-file strategies (block, exclude, release planning) work cleanly 
   ]);
   assert.ok(mdRes.stdout.includes('Excluded Large Files'));
   assert.ok(mdRes.stdout.includes('big-video.mp4'));
+});
+
+test('14. Rust accelerator active in scanProjects and SSE /api/shelve/batch/start streams live events', async () => {
+  assert.equal(isRustAccelerated(), true);
+
+  const sseRoot = path.join(tempRoot, 'sse-root');
+  await fs.mkdir(sseRoot, { recursive: true });
+  const bareDir = path.join(tempRoot, 'sse-repo.bare.git');
+  const repoDir = path.join(sseRoot, 'sse-repo');
+  await fs.mkdir(bareDir, { recursive: true });
+  await execFileAsync('git', ['init', '--bare', bareDir]);
+  await execFileAsync('git', ['clone', bareDir, repoDir]);
+  await git(repoDir, ['config', 'user.name', 'Test User']);
+  await git(repoDir, ['config', 'user.email', 'test@example.com']);
+  await git(repoDir, ['checkout', '-b', 'main']);
+  await fs.writeFile(path.join(repoDir, 'file.ts'), 'export const x = 1;\n');
+  await git(repoDir, ['add', '.']);
+  await git(repoDir, ['commit', '-m', 'init']);
+  await git(repoDir, ['push', '-u', 'origin', 'main']);
+  await fs.writeFile(path.join(repoDir, 'file.ts'), 'export const x = 2;\n');
+
+  const scan = await scanProjects({ roots: [sseRoot], includeCloud: false });
+  assert.equal(scan.acceleratedBy, 'rust');
+  assert.equal(scan.totals.activeCount, 1);
+  assert.ok(scan.projects.some((p) => p.localPath === repoDir));
+
+  const server = await startUiServer({ port: 0, roots: [sseRoot], includeCloud: false });
+  try {
+    const startRes = await fetch(`${server.url}/api/shelve/batch/start`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Reposhelf-Token': server.sessionToken,
+      },
+      body: JSON.stringify({ scope: 'unstarred', note: 'SSE live test' }),
+    });
+    assert.equal(startRes.status, 200);
+    const { jobId } = (await startRes.json()) as { jobId: string };
+    assert.ok(jobId);
+
+    const sseRes = await fetch(`${server.url}/api/jobs/${jobId}/events`);
+    assert.equal(sseRes.status, 200);
+    const sseText = await sseRes.text();
+    const events = sseText
+      .split('\n\n')
+      .filter((chunk) => chunk.startsWith('data: '))
+      .map((chunk) => JSON.parse(chunk.slice('data: '.length)) as { type: string });
+
+    const types = events.map((e) => e.type);
+    assert.ok(types.includes('start'));
+    assert.ok(types.includes('item-start'));
+    assert.ok(types.includes('step'));
+    assert.ok(types.includes('item-done'));
+    assert.ok(types.includes('done'));
+  } finally {
+    await server.close();
+  }
 });

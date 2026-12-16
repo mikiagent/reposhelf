@@ -4,3 +4,4 @@ dist-test/
 .DS_Store
 *.tgz
 .reposhelf/
+native/reposhelf-fast/target/

@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { tryExecFile } from './exec.js';
+import { rustFindOversized, rustSizePaths } from './native.js';
 import type {
   ArtifactEntry,
   IgnoredFileEntry,
@@ -64,6 +65,10 @@ const EXCLUDED_ENV_EXAMPLES = new Set(['.env.example', '.env.sample', '.env.temp
 const MAX_VAULT_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
 
 export async function getDirectorySize(targetPath: string): Promise<number> {
+  const rustSizes = await rustSizePaths([targetPath]);
+  if (rustSizes && typeof rustSizes[targetPath] === 'number') {
+    return rustSizes[targetPath];
+  }
   if (process.platform !== 'win32') {
     const du = await tryExecFile('du', ['-sk', targetPath], { timeoutMs: 30_000 });
     if (du.ok && du.stdout.trim()) {
@@ -324,10 +329,44 @@ export async function findUntrackedVaultCandidates(
   return results;
 }
 
+export async function filterTrackedArtifactCandidates(
+  repoPath: string,
+  candidates: ArtifactEntry[]
+): Promise<ArtifactEntry[]> {
+  if (candidates.length === 0) return [];
+  const res = await tryExecFile(
+    'git',
+    ['ls-files', '-z', '--', ...candidates.map((c) => c.relPath)],
+    { cwd: repoPath }
+  );
+  if (!res.ok) return [];
+  const trackedFiles = res.stdout.split('\0').filter(Boolean);
+  if (trackedFiles.length === 0) return candidates;
+
+  return candidates.filter((cand) => {
+    const prefix = cand.relPath + '/';
+    return !trackedFiles.some((tf) => tf === cand.relPath || tf.startsWith(prefix));
+  });
+}
+
 export async function findOversizedFiles(
   repoPath: string,
   maxBytes: number
 ): Promise<OversizedFileEntry[]> {
+  const rustCandidates = await rustFindOversized(repoPath, maxBytes);
+  if (rustCandidates !== null) {
+    if (rustCandidates.length === 0) return [];
+    const ignoredRes = await tryExecFile(
+      'git',
+      ['check-ignore', '-z', '--', ...rustCandidates.map((c) => c.relPath)],
+      { cwd: repoPath }
+    );
+    const ignoredSet = new Set(
+      ignoredRes.stdout ? ignoredRes.stdout.split('\0').filter(Boolean) : []
+    );
+    return rustCandidates.filter((c) => !ignoredSet.has(c.relPath));
+  }
+
   const oversized: OversizedFileEntry[] = [];
 
   // Check tracked + untracked non-ignored files that would be pushed to GitHub

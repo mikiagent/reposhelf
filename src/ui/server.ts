@@ -20,6 +20,7 @@ function parseLargeFileStrategy(val: unknown): LargeFileStrategy {
 import { browseGitHubPath } from '../github.js';
 import { listVaults } from '../vault.js';
 import { renderDashboardHtml } from './html.js';
+import { createJob, subscribeJob } from './jobs.js';
 
 export interface UiServerOptions {
   port?: number;
@@ -122,6 +123,15 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
         return;
       }
 
+      if (method === 'GET' && url.pathname.startsWith('/api/jobs/') && url.pathname.endsWith('/events')) {
+        const parts = url.pathname.split('/');
+        const jobId = parts[3] ?? '';
+        if (!jobId || !subscribeJob(jobId, res)) {
+          sendJson(res, 404, { error: 'Job not found' });
+        }
+        return;
+      }
+
       // All mutating POST routes require sessionToken
       if (method === 'POST') {
         const tokenHeader = req.headers['x-reposhelf-token'];
@@ -141,6 +151,23 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
           const forceState = typeof body.starred === 'boolean' ? body.starred : undefined;
           const result = await toggleStar(key, forceState);
           sendJson(res, 200, result);
+          return;
+        }
+
+        if (url.pathname === '/api/dehydrate/all/start') {
+          const job = createJob();
+          void (async () => {
+            try {
+              const result = await executeDehydrateAll({
+                roots: activeRoots,
+                onEvent: (ev) => job.emit(ev),
+              });
+              job.finish({ type: 'done', result });
+            } catch (err) {
+              job.finish({ type: 'error', error: err instanceof Error ? err.message : String(err) });
+            }
+          })();
+          sendJson(res, 200, { jobId: job.id });
           return;
         }
 
@@ -165,6 +192,34 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
             roots: activeRoots,
           });
           sendJson(res, 200, result);
+          return;
+        }
+
+        if (url.pathname === '/api/shelve/batch/start') {
+          const rawScope = String(body.scope ?? 'unstarred');
+          const scope: BatchOffloadScope =
+            rawScope === 'starred' || rawScope === 'all' ? rawScope : 'unstarred';
+          const targets = Array.isArray(body.targets) ? body.targets.map(String) : undefined;
+          const note = typeof body.note === 'string' && body.note.trim() ? body.note.trim() : undefined;
+          const job = createJob();
+          void (async () => {
+            try {
+              const result = await executeBatchShelve({
+                scope,
+                targets,
+                createRepo: Boolean(body.createRepo),
+                force: Boolean(body.force),
+                largeFileStrategy: parseLargeFileStrategy(body.largeFileStrategy),
+                note,
+                roots: activeRoots,
+                onEvent: (ev) => job.emit(ev),
+              });
+              job.finish({ type: 'done', result });
+            } catch (err) {
+              job.finish({ type: 'error', error: err instanceof Error ? err.message : String(err) });
+            }
+          })();
+          sendJson(res, 200, { jobId: job.id });
           return;
         }
 
@@ -227,6 +282,47 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
             roots: activeRoots,
           });
           sendJson(res, 200, plan);
+          return;
+        }
+
+        if (url.pathname === '/api/shelve/start') {
+          const target = String(body.target ?? '');
+          if (!target) {
+            sendJson(res, 400, { error: 'Missing target' });
+            return;
+          }
+          const job = createJob();
+          const name = target.split('/').pop() || target;
+          job.emit({ type: 'start', total: 1, readyCount: 1, totalFreeableBytes: 0 });
+          job.emit({ type: 'item-start', index: 1, total: 1, name, branch: '', sizeBytes: 0 });
+          void (async () => {
+            try {
+              const result = await executeShelve(target, {
+                force: Boolean(body.force),
+                createRepo: Boolean(body.createRepo),
+                noStub: Boolean(body.noStub),
+                largeFileStrategy: parseLargeFileStrategy(body.largeFileStrategy),
+                note: typeof body.note === 'string' && body.note.trim() ? body.note.trim() : undefined,
+                roots: activeRoots,
+                onProgress: (msg) => job.emit({ type: 'step', name, message: msg }),
+              });
+              job.emit({
+                type: 'item-done',
+                index: 1,
+                total: 1,
+                name: result.plan.name,
+                status: 'ok',
+                freedBytes: result.freedBytes,
+                wipRef: result.wipRef,
+              });
+              job.finish({ type: 'done', result });
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              job.emit({ type: 'item-done', index: 1, total: 1, name, status: 'error', freedBytes: 0, message: msg });
+              job.finish({ type: 'error', error: msg });
+            }
+          })();
+          sendJson(res, 200, { jobId: job.id });
           return;
         }
 

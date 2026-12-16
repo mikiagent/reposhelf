@@ -1,6 +1,6 @@
 {
   "name": "reposhelf",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "iCloud Smart Sync for GitHub repositories — dehydrate build bloat, shelve messy WIP + .env to GitHub, and wake projects on demand.",
   "type": "module",
   "bin": {
@@ -12,7 +12,8 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc && chmod +x dist/cli.js",
+    "build": "tsc && chmod +x dist/cli.js && (command -v cargo >/dev/null 2>&1 && npm run build:rust || true)",
+    "build:rust": "cargo build --release --manifest-path native/reposhelf-fast/Cargo.toml",
     "test": "tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js",
     "dev": "tsc --watch",
     "clean": "rm -rf dist dist-test"

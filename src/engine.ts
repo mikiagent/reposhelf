@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   classifyIgnoredFiles,
   detectInstallCommand,
+  filterTrackedArtifactCandidates,
   findOversizedFiles,
   findRebuildableArtifacts,
   findUntrackedVaultCandidates,
@@ -58,15 +59,19 @@ import {
   HANDOFF_MD_PATH,
   renderHandoffMarkdown,
 } from './handoff.js';
+import { isRustAccelerated, rustScanWorkspace, type RustScannedTarget } from './native.js';
 import type {
+  ArtifactEntry,
   BatchOffloadScope,
   BatchShelvePlan,
   BatchShelvePlanItem,
   BatchShelveResult,
   DehydratePlan,
   DehydrateResult,
+  GitInspection,
   IgnoredFileEntry,
   LargeFileStrategy,
+  OversizedFileEntry,
   ProjectInfo,
   ReleaseAssetRecord,
   RepoState,
@@ -317,9 +322,22 @@ export async function scanProjects(options: {
     vaultMap.set(v.repoKey, v);
   }
 
-  const targets = await discoverLocalTargets(rootSpecs, includeNonGit);
+  const rustTargets = await rustScanWorkspace(rootSpecs, {
+    includeNonGit,
+    maxOversizedBytes: config.maxFileSizeMb * 1024 * 1024,
+  });
+  const usedRust = rustTargets !== null;
+  const targets: Array<DiscoveredTarget & { rust?: RustScannedTarget }> = rustTargets
+    ? rustTargets.map((r) => ({
+        fullPath: r.fullPath,
+        kind: r.kind,
+        isAgentWorktree: r.isAgentWorktree,
+        displayNameOverride: r.displayNameOverride ?? undefined,
+        rust: r,
+      }))
+    : await discoverLocalTargets(rootSpecs, includeNonGit);
 
-  const localProjects = await mapWithConcurrency(targets, 8, async (target): Promise<ProjectInfo | null> => {
+  const localProjects = await mapWithConcurrency(targets, 16, async (target): Promise<ProjectInfo | null> => {
     const fullPath = target.fullPath;
     const displayName = target.displayNameOverride ?? formatDisplayName(fullPath);
 
@@ -358,11 +376,17 @@ export async function scanProjects(options: {
 
     if (target.kind === 'non-git') {
       const repoKey = makeRepoKey({ name: displayName, localPath: fullPath });
-      const [sizeBytes, artifacts, dirStat] = await Promise.all([
-        getDirectorySize(fullPath),
-        findRebuildableArtifacts(fullPath, { isGitRepo: false }),
-        fs.stat(fullPath).catch(() => null),
-      ]);
+      const [sizeBytes, artifacts, lastModifiedAt] = target.rust
+        ? [
+            target.rust.sizeBytes,
+            target.rust.artifacts,
+            target.rust.mtimeMs ? new Date(target.rust.mtimeMs).toISOString() : null,
+          ]
+        : await Promise.all([
+            getDirectorySize(fullPath),
+            findRebuildableArtifacts(fullPath, { isGitRepo: false }),
+            fs.stat(fullPath).then((s) => s.mtime.toISOString()).catch(() => null),
+          ]);
       const reclaimableBytes = artifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
       const regEntry = registry.entries[repoKey];
       const state: RepoState =
@@ -388,14 +412,20 @@ export async function scanProjects(options: {
         unpushedCount: 0,
         hasVault: false,
         vaultFileCount: 0,
-        lastModifiedAt: dirStat ? dirStat.mtime.toISOString() : null,
+        lastModifiedAt,
         description: null,
         isPrivate: null,
         stub: null,
       };
     }
 
-    const git = await inspectGitRepo(fullPath);
+    const git = target.rust
+      ? await inspectGitRepo(fullPath, {
+          isWorktree: target.rust.isWorktree,
+          mainWorktreePath: target.rust.mainWorktreePath,
+          remoteUrl: target.rust.remoteUrl,
+        })
+      : await inspectGitRepo(fullPath);
     if (!git.isGitRepo) return null;
 
     const repoKey = makeRepoKey({
@@ -406,11 +436,17 @@ export async function scanProjects(options: {
       isWorktree: git.isWorktree,
     });
 
-    const [sizeBytes, artifacts, dirStat] = await Promise.all([
-      getDirectorySize(fullPath),
-      findRebuildableArtifacts(fullPath, { isGitRepo: true }),
-      fs.stat(fullPath).catch(() => null),
-    ]);
+    const [sizeBytes, artifacts, lastModifiedAt] = target.rust
+      ? [
+          target.rust.sizeBytes,
+          await filterTrackedArtifactCandidates(fullPath, target.rust.artifacts),
+          target.rust.mtimeMs ? new Date(target.rust.mtimeMs).toISOString() : null,
+        ]
+      : await Promise.all([
+          getDirectorySize(fullPath),
+          findRebuildableArtifacts(fullPath, { isGitRepo: true }),
+          fs.stat(fullPath).then((s) => s.mtime.toISOString()).catch(() => null),
+        ]);
     const reclaimableBytes = artifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
     const regEntry = registry.entries[repoKey];
     const state: RepoState =
@@ -438,7 +474,7 @@ export async function scanProjects(options: {
       unpushedCount: git.unpushedCount,
       hasVault: Boolean(vault),
       vaultFileCount: vault?.fileCount ?? 0,
-      lastModifiedAt: dirStat ? dirStat.mtime.toISOString() : null,
+      lastModifiedAt,
       description: null,
       isPrivate: null,
       stub: null,
@@ -598,6 +634,7 @@ export async function scanProjects(options: {
     totals,
     roots: rootSpecs.map((s) => s.dir),
     disk,
+    acceleratedBy: usedRust || isRustAccelerated() ? 'rust' : 'node',
     ghAvailable,
     ghUser,
   };
@@ -702,14 +739,21 @@ export async function executeDehydrate(
 
 export async function planShelve(
   target: string,
-  options: ShelveOptions = {}
+  options: ShelveOptions & {
+    preScanned?: {
+      sizeBytes?: number;
+      artifacts?: ArtifactEntry[];
+      git?: GitInspection;
+      oversizedFiles?: OversizedFileEntry[];
+    };
+  } = {}
 ): Promise<ShelvePlan> {
   const resolved = await resolveLocalProjectPath(target, options.roots);
   const name = formatDisplayName(resolved);
   if (await isStubDirectory(resolved)) {
     throw new Error(`"${name}" is already shelved.`);
   }
-  const git = await inspectGitRepo(resolved);
+  const git = options.preScanned?.git ?? (await inspectGitRepo(resolved));
   const config = await loadConfig();
   const maxFileBytes = (options.maxFileSizeMb ?? config.maxFileSizeMb) * 1024 * 1024;
   const repoKey = makeRepoKey({
@@ -763,11 +807,17 @@ export async function planShelve(
 
   const [localSizeBytes, reclaimableArtifacts, ignored, untrackedVaults, oversizedFiles] =
     await Promise.all([
-      getDirectorySize(resolved),
-      findRebuildableArtifacts(resolved, { isGitRepo: true }),
+      options.preScanned?.sizeBytes !== undefined
+        ? Promise.resolve(options.preScanned.sizeBytes)
+        : getDirectorySize(resolved),
+      options.preScanned?.artifacts !== undefined
+        ? Promise.resolve(options.preScanned.artifacts)
+        : findRebuildableArtifacts(resolved, { isGitRepo: true }),
       classifyIgnoredFiles(resolved, config.extraVaultPatterns),
       findUntrackedVaultCandidates(resolved, config.extraVaultPatterns),
-      findOversizedFiles(resolved, maxFileBytes),
+      options.preScanned?.oversizedFiles !== undefined
+        ? Promise.resolve(options.preScanned.oversizedFiles)
+        : findOversizedFiles(resolved, maxFileBytes),
     ]);
 
   // Combine ignored + untracked vault candidates (deduped by relPath)
@@ -899,6 +949,7 @@ export async function executeShelve(
   const remoteName = 'origin';
 
   if (plan.gitAction === 'create-and-push') {
+    options.onProgress?.('Creating private GitHub repository…');
     if (!plan.isGitRepo) {
       await execFileAsync('git', ['init', '-b', 'main'], { cwd: plan.targetPath });
     }
@@ -924,6 +975,7 @@ export async function executeShelve(
   let vaultSummary: VaultSummary | null = null;
   const vaultRelPaths = plan.vaultCandidates.map((f) => f.relPath);
   if (vaultRelPaths.length > 0) {
+    options.onProgress?.(`Encrypting ${vaultRelPaths.length} secret(s) into local vault…`);
     vaultSummary = await packAndVerifyVault(repoKey, plan.targetPath, vaultRelPaths);
   }
 
@@ -944,6 +996,7 @@ export async function executeShelve(
     githubRepo &&
     plan.gitAction !== 'create-and-push'
   ) {
+    options.onProgress?.(`Uploading ${plan.oversizedFiles.length} large file(s) to GitHub Release…`);
     releaseAssets = await uploadSpilloverAssets(githubRepo, plan.targetPath, plan.oversizedFiles, {
       targetRef: plan.branch,
     });
@@ -959,6 +1012,7 @@ export async function executeShelve(
     headSha: string | null
   ): Promise<{ wipRef: string; wipSha: string }> => {
     const refName = plan.targetDehydratedRef ?? buildDehydratedRefName(plan.branch, plan.targetPath);
+    options.onProgress?.(`Writing REPOSHELF_HANDOFF.md & pushing ${refName}…`);
     const handoff = await collectHandoffManifest({
       repoPath: plan.targetPath,
       projectName: plan.name,
@@ -1036,12 +1090,14 @@ export async function executeShelve(
     githubRepo &&
     !uploadedReleaseBeforePush
   ) {
+    options.onProgress?.(`Uploading ${plan.oversizedFiles.length} large file(s) to GitHub Release…`);
     releaseAssets = await uploadSpilloverAssets(githubRepo, plan.targetPath, plan.oversizedFiles, {
       targetRef: wipSha ?? plan.branch,
     });
   }
 
   // 3. Safely remove local contents and leave lightweight stub (or delete directory)
+  options.onProgress?.('Freeing local disk & writing stub…');
   let stubPath: string | null = null;
   if (plan.willCreateStub) {
     const entries = await fs.readdir(plan.targetPath);
@@ -1315,12 +1371,16 @@ export async function planBatchShelve(options: {
     return true;
   });
 
-  const items = await mapWithConcurrency(matching, 6, async (p): Promise<BatchShelvePlanItem> => {
+  const items = await mapWithConcurrency(matching, 12, async (p): Promise<BatchShelvePlanItem> => {
     const plan = await planShelve(p.localPath!, {
       createRepo: options.createRepo,
       force: options.force,
       largeFileStrategy: options.largeFileStrategy,
       roots: options.roots,
+      preScanned: {
+        sizeBytes: p.sizeBytes,
+        ...(p.reclaimableBytes === 0 ? { artifacts: [] } : {}),
+      },
     });
     return {
       name: p.name,
@@ -1345,6 +1405,21 @@ export async function planBatchShelve(options: {
   };
 }
 
+export type BatchProgressEvent =
+  | { type: 'start'; total: number; readyCount: number; totalFreeableBytes: number }
+  | { type: 'item-start'; index: number; total: number; name: string; branch: string; sizeBytes: number }
+  | { type: 'step'; name: string; message: string }
+  | {
+      type: 'item-done';
+      index: number;
+      total: number;
+      name: string;
+      status: 'ok' | 'skipped' | 'error';
+      freedBytes: number;
+      wipRef?: string | null;
+      message?: string;
+    };
+
 export async function executeBatchShelve(options: {
   scope: BatchOffloadScope;
   targets?: string[];
@@ -1354,29 +1429,62 @@ export async function executeBatchShelve(options: {
   largeFileStrategy?: LargeFileStrategy;
   note?: string;
   includeNonGit?: boolean;
+  onEvent?: (ev: BatchProgressEvent) => void;
 }): Promise<BatchShelveResult> {
   const batchPlan = await planBatchShelve(options);
   const targetSet = options.targets
     ? new Set(options.targets.map((t) => path.resolve(t)))
     : null;
 
+  const selected = batchPlan.items.filter(
+    (item) => !targetSet || targetSet.has(path.resolve(item.localPath))
+  );
+  const readyCount = selected.filter((i) => i.plan.canProceed).length;
+  const totalFreeableBytes = selected
+    .filter((i) => i.plan.canProceed)
+    .reduce((acc, i) => acc + i.sizeBytes, 0);
+
+  options.onEvent?.({
+    type: 'start',
+    total: selected.length,
+    readyCount,
+    totalFreeableBytes,
+  });
+
   const succeeded: BatchShelveResult['succeeded'] = [];
   const skipped: BatchShelveResult['skipped'] = [];
   const failed: BatchShelveResult['failed'] = [];
   let totalFreedBytes = 0;
 
-  for (const item of batchPlan.items) {
-    if (targetSet && !targetSet.has(path.resolve(item.localPath))) {
-      continue;
-    }
+  for (let i = 0; i < selected.length; i += 1) {
+    const item = selected[i];
     if (!item.plan.canProceed) {
       skipped.push({
         name: item.name,
         localPath: item.localPath,
         blockers: item.plan.blockers,
       });
+      options.onEvent?.({
+        type: 'item-done',
+        index: i + 1,
+        total: selected.length,
+        name: item.name,
+        status: 'skipped',
+        freedBytes: 0,
+        message: item.plan.blockers[0] ?? 'Blocked',
+      });
       continue;
     }
+
+    options.onEvent?.({
+      type: 'item-start',
+      index: i + 1,
+      total: selected.length,
+      name: item.name,
+      branch: item.branch,
+      sizeBytes: item.sizeBytes,
+    });
+
     try {
       const res = await executeShelve(item.localPath, {
         createRepo: options.createRepo,
@@ -1384,6 +1492,9 @@ export async function executeBatchShelve(options: {
         largeFileStrategy: options.largeFileStrategy,
         note: options.note,
         roots: options.roots,
+        onProgress: (msg) => {
+          options.onEvent?.({ type: 'step', name: item.name, message: msg });
+        },
       });
       succeeded.push({
         name: item.name,
@@ -1392,11 +1503,30 @@ export async function executeBatchShelve(options: {
         wipRef: res.wipRef,
       });
       totalFreedBytes += res.freedBytes;
+      options.onEvent?.({
+        type: 'item-done',
+        index: i + 1,
+        total: selected.length,
+        name: item.name,
+        status: 'ok',
+        freedBytes: res.freedBytes,
+        wipRef: res.wipRef,
+      });
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
       failed.push({
         name: item.name,
         localPath: item.localPath,
-        error: err instanceof Error ? err.message : String(err),
+        error: errMsg,
+      });
+      options.onEvent?.({
+        type: 'item-done',
+        index: i + 1,
+        total: selected.length,
+        name: item.name,
+        status: 'error',
+        freedBytes: 0,
+        message: errMsg,
       });
     }
   }
@@ -1413,6 +1543,7 @@ export async function executeBatchShelve(options: {
 export async function executeDehydrateAll(options: {
   dryRun?: boolean;
   roots?: string[];
+  onEvent?: (ev: BatchProgressEvent) => void;
 } = {}): Promise<{
   count: number;
   totalReclaimedBytes: number;
@@ -1422,15 +1553,39 @@ export async function executeDehydrateAll(options: {
   const candidates = scan.projects.filter(
     (p) => p.localPath && p.state !== 'shelved' && p.reclaimableBytes > 0
   );
+  options.onEvent?.({
+    type: 'start',
+    total: candidates.length,
+    readyCount: candidates.length,
+    totalFreeableBytes: candidates.reduce((acc, p) => acc + p.reclaimableBytes, 0),
+  });
+
   const results: DehydrateResult[] = [];
   let totalReclaimedBytes = 0;
-  for (const p of candidates) {
+  for (let i = 0; i < candidates.length; i += 1) {
+    const p = candidates[i];
+    options.onEvent?.({
+      type: 'item-start',
+      index: i + 1,
+      total: candidates.length,
+      name: p.name,
+      branch: p.branch ?? 'no-git',
+      sizeBytes: p.reclaimableBytes,
+    });
     const res = await executeDehydrate(p.localPath!, {
       dryRun: options.dryRun,
       roots: options.roots,
     });
     results.push(res);
     totalReclaimedBytes += res.reclaimedBytes;
+    options.onEvent?.({
+      type: 'item-done',
+      index: i + 1,
+      total: candidates.length,
+      name: p.name,
+      status: 'ok',
+      freedBytes: res.reclaimedBytes,
+    });
   }
   return {
     count: results.length,

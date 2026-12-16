@@ -511,6 +511,48 @@ export function renderDashboardHtml(sessionToken: string): string {
     }
     .batch-status-ready { color: var(--green); font-weight: 600; }
     .batch-status-blocked { color: var(--yellow); font-weight: 600; }
+    .progress-track {
+      width: 100%;
+      height: 10px;
+      background: #0c0f17;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 10px 0;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--accent), var(--green));
+      transition: width 0.25s ease;
+    }
+    .live-active {
+      font-size: 13px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: #131926;
+      border: 1px solid #263147;
+      margin-bottom: 10px;
+      color: var(--accent);
+    }
+    .live-log {
+      max-height: 250px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #090b10;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .live-log-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 4px 0;
+      border-bottom: 1px solid #141925;
+    }
+    .live-log-row:last-child { border-bottom: none; }
     pre {
       background: #080a0f;
       border: 1px solid var(--border);
@@ -973,14 +1015,118 @@ export function renderDashboardHtml(sessionToken: string): string {
       }
     }
 
+    function openLiveJobModal(title, jobId, onDone) {
+      const body =
+        '<div style="display:flex;justify-content:space-between;font-size:13px;">' +
+          '<span id="liveCount">Starting…</span>' +
+          '<span id="liveFreed" style="color:var(--green);font-weight:600;">0 B freed</span>' +
+        '</div>' +
+        '<div class="progress-track"><div class="progress-fill" id="liveBar"></div></div>' +
+        '<div class="live-active" id="liveActive">Connecting to stream…</div>' +
+        '<div class="live-log" id="liveLog"></div>';
+
+      openModal(title, body, [
+        { label: 'Running…', id: 'liveCloseBtn', disabled: true, onClick: closeModal }
+      ]);
+
+      let total = 1;
+      let freedSoFar = 0;
+      let doneCount = 0;
+      const es = new EventSource('/api/jobs/' + encodeURIComponent(jobId) + '/events');
+
+      function appendLog(html) {
+        const log = document.getElementById('liveLog');
+        if (!log) return;
+        const row = document.createElement('div');
+        row.className = 'live-log-row';
+        row.innerHTML = html;
+        log.appendChild(row);
+        log.scrollTop = log.scrollHeight;
+      }
+
+      es.onmessage = (e) => {
+        const ev = JSON.parse(e.data);
+        const countEl = document.getElementById('liveCount');
+        const freedEl = document.getElementById('liveFreed');
+        const barEl = document.getElementById('liveBar');
+        const activeEl = document.getElementById('liveActive');
+        const closeBtn = document.getElementById('liveCloseBtn');
+
+        if (ev.type === 'start') {
+          total = Math.max(1, ev.total || 1);
+          if (countEl) countEl.textContent = '0 / ' + ev.total + ' processed';
+        } else if (ev.type === 'item-start') {
+          if (activeEl) {
+            activeEl.textContent = '● [' + ev.index + '/' + ev.total + '] ' + ev.name + (ev.branch ? ' (' + ev.branch + ')' : '') + ' — Preparing…';
+          }
+        } else if (ev.type === 'step') {
+          if (activeEl) {
+            activeEl.textContent = '● ' + ev.name + ' — ' + ev.message;
+          }
+        } else if (ev.type === 'item-done') {
+          doneCount += 1;
+          freedSoFar += ev.freedBytes || 0;
+          const pct = Math.min(100, Math.round((doneCount / total) * 100));
+          if (barEl) barEl.style.width = pct + '%';
+          if (countEl) countEl.textContent = doneCount + ' / ' + total + ' processed (' + pct + '%)';
+          if (freedEl) freedEl.textContent = fmtBytes(freedSoFar) + ' freed';
+
+          if (ev.status === 'ok') {
+            appendLog(
+              '<span style="color:var(--green)">✓ ' + esc(ev.name) + '</span>' +
+              '<span style="color:var(--muted)">' + fmtBytes(ev.freedBytes) + '</span>'
+            );
+          } else if (ev.status === 'skipped') {
+            appendLog(
+              '<span style="color:var(--yellow)">⏭ ' + esc(ev.name) + ' — ' + esc(ev.message || 'Skipped') + '</span>' +
+              '<span style="color:var(--muted)">skipped</span>'
+            );
+          } else {
+            appendLog(
+              '<span style="color:var(--red)">✖ ' + esc(ev.name) + ' — ' + esc(ev.message || 'Failed') + '</span>' +
+              '<span style="color:var(--red)">error</span>'
+            );
+          }
+        } else if (ev.type === 'done' || ev.type === 'error') {
+          es.close();
+          if (barEl) barEl.style.width = '100%';
+          if (activeEl) {
+            activeEl.style.color = ev.type === 'error' ? 'var(--red)' : 'var(--green)';
+            activeEl.textContent = ev.type === 'error'
+              ? '✖ Finished with error: ' + (ev.error || 'Unknown error')
+              : '✓ Completed! ' + fmtBytes(freedSoFar) + ' freed.';
+          }
+          if (closeBtn) {
+            closeBtn.disabled = false;
+            closeBtn.textContent = 'Done';
+            closeBtn.className = 'primary';
+          }
+          if (onDone) onDone(ev);
+        }
+      };
+
+      es.onerror = () => {
+        es.close();
+        const closeBtn = document.getElementById('liveCloseBtn');
+        if (closeBtn) {
+          closeBtn.disabled = false;
+          closeBtn.textContent = 'Close';
+        }
+      };
+    }
+
     async function handleDehydrateAll(btn) {
       const orig = btn.textContent;
       btn.disabled = true;
-      btn.textContent = 'Dehydrating…';
+      btn.textContent = 'Starting…';
       try {
-        const res = await apiPost('/api/dehydrate/all', {});
-        showBanner('Dehydrated ' + res.count + ' repo(s) — reclaimed ' + fmtBytes(res.totalReclaimedBytes), 'ok');
-        await loadProjects();
+        const { jobId } = await apiPost('/api/dehydrate/all/start', {});
+        openLiveJobModal('Dehydrating Rebuildable Bloat', jobId, async (ev) => {
+          if (ev.result) {
+            showBanner('Dehydrated ' + ev.result.count + ' repo(s) — reclaimed ' + fmtBytes(ev.result.totalReclaimedBytes), 'ok');
+          }
+          await loadProjects();
+        });
       } catch (err) {
         showBanner('Dehydrate all failed: ' + err.message, 'error');
       } finally {
@@ -1122,21 +1268,25 @@ export function renderDashboardHtml(sessionToken: string): string {
             const noteVal = document.getElementById('batchNoteInput')?.value?.trim() || '';
             const btn = document.getElementById('confirmBatchBtn');
             btn.disabled = true;
-            btn.textContent = 'Offloading ' + plan.readyCount + ' branch(es)…';
+            btn.textContent = 'Starting…';
             try {
-              const res = await apiPost('/api/shelve/batch', {
+              const { jobId } = await apiPost('/api/shelve/batch/start', {
                 scope: opts.scope,
                 createRepo: opts.createRepo,
                 force: opts.force,
                 largeFileStrategy: opts.largeFileStrategy,
                 note: noteVal || undefined
               });
-              closeModal();
-              showBanner(
-                'Batch offloaded ' + res.succeeded.length + ' branch(es) (' + fmtBytes(res.totalFreedBytes) + ' freed), skipped ' + res.skipped.length + ', failed ' + res.failed.length,
-                res.failed.length > 0 ? 'error' : 'ok'
-              );
-              await loadProjects();
+              openLiveJobModal('Offloading Branches to GitHub', jobId, async (ev) => {
+                if (ev.result) {
+                  const res = ev.result;
+                  showBanner(
+                    'Batch offloaded ' + res.succeeded.length + ' branch(es) (' + fmtBytes(res.totalFreedBytes) + ' freed), skipped ' + res.skipped.length + ', failed ' + res.failed.length,
+                    res.failed.length > 0 ? 'error' : 'ok'
+                  );
+                }
+                await loadProjects();
+              });
             } catch (err) {
               closeModal();
               showBanner('Batch offload failed: ' + err.message, 'error');
@@ -1289,19 +1439,22 @@ export function renderDashboardHtml(sessionToken: string): string {
           onClick: async () => {
             const confirmBtn = document.getElementById('confirmShelveBtn');
             confirmBtn.disabled = true;
-            confirmBtn.textContent = 'Shelving…';
+            confirmBtn.textContent = 'Starting…';
             try {
               const noteVal = document.getElementById('shelveNoteInput')?.value?.trim() || '';
-              const res = await apiPost('/api/shelve', {
+              const { jobId } = await apiPost('/api/shelve/start', {
                 target: p.localPath,
                 createRepo: opts.createRepo,
                 force: opts.force,
                 largeFileStrategy: opts.largeFileStrategy,
                 note: noteVal || undefined
               });
-              closeModal();
-              showBanner('Shelved ' + p.name + ' (' + fmtBytes(res.freedBytes) + ' freed)', 'ok');
-              await loadProjects();
+              openLiveJobModal('Shelving ' + p.name + ' to GitHub', jobId, async (ev) => {
+                if (ev.result) {
+                  showBanner('Shelved ' + p.name + ' (' + fmtBytes(ev.result.freedBytes) + ' freed)', 'ok');
+                }
+                await loadProjects();
+              });
             } catch (err) {
               closeModal();
               showBanner('Shelve failed: ' + err.message, 'error');
@@ -1388,7 +1541,9 @@ export function renderDashboardHtml(sessionToken: string): string {
       if (!d) return;
 
       document.getElementById('subtitle').textContent =
-        'Scanning ' + d.roots.length + ' root(s)' + (d.ghUser ? ' · GitHub @' + d.ghUser : '');
+        'Scanning ' + d.roots.length + ' root(s)' +
+        (d.ghUser ? ' · GitHub @' + d.ghUser : '') +
+        (d.acceleratedBy === 'rust' ? ' · ⚡ Rust' : '');
       document.getElementById('statLocal').textContent = fmtBytes(d.totals.totalLocalBytes);
       document.getElementById('statBloat').textContent = fmtBytes(d.totals.totalReclaimableBytes);
       document.getElementById('statActive').textContent = d.totals.activeCount + ' / ' + (d.totals.worktreeCount || 0);

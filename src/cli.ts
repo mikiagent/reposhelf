@@ -16,10 +16,11 @@ import {
 import { tryExecFile } from './exec.js';
 import { c, formatBytes, renderProjectTable } from './format.js';
 import { browseGitHubPath, getGhAuthUser, isGhAvailable } from './github.js';
+import { getRustBinaryPath, isRustAccelerated } from './native.js';
 import { startUiServer } from './ui/server.js';
 import { deleteVault, inspectVault, isKeychainBacked, listVaults } from './vault.js';
 
-const VERSION = '0.6.0';
+const VERSION = '0.7.0';
 
 interface ParsedArgs {
   positional: string[];
@@ -518,6 +519,9 @@ async function cmdDoctor(): Promise<void> {
     `  GitHub auth:    ${ghAuthed ? c('green', `authenticated as @${ghUser ?? 'unknown'}`) : c('yellow', 'not authenticated')}`
   );
   console.log(`  REPOSHELF_HOME: ${getReposhelfHome()}`);
+  console.log(
+    `  Accelerator:    ${isRustAccelerated() ? c('green', `Rust native (${getRustBinaryPath()})`) : c('yellow', 'Node.js fallback (run "npm run build:rust" to enable Rust)')}`
+  );
   console.log(
     `  Vault master:   ${keychain ? c('green', 'macOS Keychain') : c('cyan', 'local master.key (0600)')}`
   );
