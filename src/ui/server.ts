@@ -1,0 +1,215 @@
+import crypto from 'node:crypto';
+import http from 'node:http';
+import { URL } from 'node:url';
+import {
+  executeDehydrate,
+  executeShelve,
+  executeWake,
+  planShelve,
+  scanProjects,
+} from '../engine.js';
+import { browseGitHubPath } from '../github.js';
+import { listVaults } from '../vault.js';
+import { renderDashboardHtml } from './html.js';
+
+export interface UiServerOptions {
+  port?: number;
+  roots?: string[];
+  includeCloud?: boolean;
+}
+
+export interface UiServerHandle {
+  url: string;
+  port: number;
+  sessionToken: string;
+  close: () => Promise<void>;
+}
+
+function sendJson(res: http.ServerResponse, status: number, data: unknown): void {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > 1024 * 1024) {
+      throw new Error('Request body too large');
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {};
+  return JSON.parse(raw) as Record<string, unknown>;
+}
+
+function isLocalhostHost(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return false;
+  const host = hostHeader.split(':')[0]?.toLowerCase();
+  return host === '127.0.0.1' || host === 'localhost';
+}
+
+export async function startUiServer(options: UiServerOptions = {}): Promise<UiServerHandle> {
+  const sessionToken = crypto.randomBytes(32).toString('hex');
+  const requestedPort = options.port ?? 4747;
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      if (!isLocalhostHost(req.headers.host)) {
+        sendJson(res, 403, { error: 'Invalid Host header' });
+        return;
+      }
+
+      const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
+      const method = req.method ?? 'GET';
+
+      if (method === 'GET' && url.pathname === '/') {
+        const html = renderDashboardHtml(sessionToken);
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(html);
+        return;
+      }
+
+      if (method === 'GET' && url.pathname === '/api/projects') {
+        const refreshCloud = url.searchParams.get('refresh') === '1';
+        const sortParam = url.searchParams.get('sort');
+        const sort = sortParam === 'name' || sortParam === 'recent' ? sortParam : 'size';
+        const summary = await scanProjects({
+          roots: options.roots,
+          includeCloud: options.includeCloud,
+          refreshCloud,
+          sort,
+        });
+        sendJson(res, 200, summary);
+        return;
+      }
+
+      if (method === 'GET' && url.pathname === '/api/vault') {
+        const vaults = await listVaults();
+        sendJson(res, 200, { vaults });
+        return;
+      }
+
+      if (method === 'GET' && url.pathname === '/api/browse') {
+        const repo = url.searchParams.get('repo') ?? '';
+        const subpath = url.searchParams.get('path') ?? '';
+        if (!repo) {
+          sendJson(res, 400, { error: 'Missing repo query parameter' });
+          return;
+        }
+        const data = await browseGitHubPath(repo, subpath);
+        sendJson(res, 200, data);
+        return;
+      }
+
+      // All mutating POST routes require sessionToken
+      if (method === 'POST') {
+        const tokenHeader = req.headers['x-reposhelf-token'];
+        if (tokenHeader !== sessionToken) {
+          sendJson(res, 403, { error: 'Forbidden: invalid or missing X-Reposhelf-Token' });
+          return;
+        }
+
+        const body = await readJsonBody(req);
+
+        if (url.pathname === '/api/dehydrate') {
+          const target = String(body.target ?? '');
+          if (!target) {
+            sendJson(res, 400, { error: 'Missing target' });
+            return;
+          }
+          const result = await executeDehydrate(target, {
+            dryRun: Boolean(body.dryRun),
+            roots: options.roots,
+          });
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (url.pathname === '/api/shelve/plan') {
+          const target = String(body.target ?? '');
+          if (!target) {
+            sendJson(res, 400, { error: 'Missing target' });
+            return;
+          }
+          const plan = await planShelve(target, {
+            createRepo: Boolean(body.createRepo),
+            noStub: Boolean(body.noStub),
+            force: Boolean(body.force),
+            roots: options.roots,
+          });
+          sendJson(res, 200, plan);
+          return;
+        }
+
+        if (url.pathname === '/api/shelve') {
+          const target = String(body.target ?? '');
+          if (!target) {
+            sendJson(res, 400, { error: 'Missing target' });
+            return;
+          }
+          const result = await executeShelve(target, {
+            force: Boolean(body.force),
+            createRepo: Boolean(body.createRepo),
+            noStub: Boolean(body.noStub),
+            roots: options.roots,
+          });
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (url.pathname === '/api/wake') {
+          const target = String(body.target ?? '');
+          if (!target) {
+            sendJson(res, 400, { error: 'Missing target' });
+            return;
+          }
+          const result = await executeWake(target, {
+            install: Boolean(body.install),
+            fullClone: Boolean(body.full),
+            roots: options.roots,
+          });
+          sendJson(res, 200, result);
+          return;
+        }
+      }
+
+      sendJson(res, 404, { error: 'Not found' });
+    } catch (err) {
+      sendJson(res, 500, {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(requestedPort, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  const actualPort = typeof addr === 'object' && addr ? addr.port : requestedPort;
+
+  return {
+    url: `http://127.0.0.1:${actualPort}`,
+    port: actualPort,
+    sessionToken,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      }),
+  };
+}

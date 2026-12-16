@@ -1,0 +1,280 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { tryExecFile } from './exec.js';
+import type { ArtifactEntry, IgnoredFileEntry, OversizedFileEntry } from './types.js';
+
+export const REBUILDABLE_DIR_NAMES = new Set([
+  'node_modules',
+  '.venv',
+  'venv',
+  'target',
+  '.next',
+  '.nuxt',
+  '.svelte-kit',
+  '.astro',
+  'dist',
+  'build',
+  '.turbo',
+  '.cache',
+  '.parcel-cache',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.gradle',
+  'Pods',
+  'DerivedData',
+  'coverage',
+  '.tox',
+  '.nox',
+  '.output',
+  '.vite',
+  '.angular',
+  'out',
+]);
+
+const SAFE_JUNK_BASENAMES = new Set(['.DS_Store', 'Thumbs.db', '.eslintcache']);
+const EXCLUDED_ENV_EXAMPLES = new Set(['.env.example', '.env.sample', '.env.template', '.env.schema']);
+const MAX_VAULT_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
+
+export async function getDirectorySize(targetPath: string): Promise<number> {
+  try {
+    const stat = await fs.lstat(targetPath);
+    if (stat.isSymbolicLink()) {
+      return 0;
+    }
+    if (!stat.isDirectory()) {
+      return stat.size;
+    }
+    let total = 0;
+    const entries = await fs.readdir(targetPath, { withFileTypes: true });
+    for (const entry of entries) {
+      const childPath = path.join(targetPath, entry.name);
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
+      if (entry.isDirectory()) {
+        total += await getDirectorySize(childPath);
+      } else if (entry.isFile()) {
+        try {
+          const childStat = await fs.lstat(childPath);
+          total += childStat.size;
+        } catch {
+          // ignore transient files
+        }
+      }
+    }
+    return total;
+  } catch {
+    return 0;
+  }
+}
+
+export async function hasTrackedFiles(repoPath: string, relPath: string): Promise<boolean> {
+  const res = await tryExecFile('git', ['ls-files', '--', relPath], { cwd: repoPath });
+  if (!res.ok) {
+    // Fail-safe: if git cannot verify, assume tracked so we never delete it
+    return true;
+  }
+  return res.stdout.trim().length > 0;
+}
+
+export async function findRebuildableArtifacts(repoPath: string): Promise<ArtifactEntry[]> {
+  const results: ArtifactEntry[] = [];
+
+  async function walk(currentDir: string, relPrefix: string, depth: number): Promise<void> {
+    if (depth > 4) return;
+    let entries;
+    try {
+      entries = await fs.readdir(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      if (entry.name === '.git') continue;
+
+      const relPath = relPrefix ? path.posix.join(relPrefix, entry.name) : entry.name;
+      const absPath = path.join(currentDir, entry.name);
+
+      if (REBUILDABLE_DIR_NAMES.has(entry.name)) {
+        const tracked = await hasTrackedFiles(repoPath, relPath);
+        if (!tracked) {
+          const sizeBytes = await getDirectorySize(absPath);
+          results.push({ relPath, absPath, sizeBytes });
+          continue; // do not descend into a directory we already mark for deletion
+        }
+      }
+
+      await walk(absPath, relPath, depth + 1);
+    }
+  }
+
+  await walk(repoPath, '', 0);
+  return results.sort((a, b) => b.sizeBytes - a.sizeBytes);
+}
+
+function globToRegex(pattern: string): RegExp {
+  const escaped = pattern
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*/g, '.*')
+    .replace(/\?/g, '.');
+  return new RegExp(`^${escaped}$`);
+}
+
+export function isVaultCandidatePath(relPath: string, extraPatterns: string[] = []): boolean {
+  const normalized = relPath.replace(/\\/g, '/');
+  const base = path.posix.basename(normalized);
+
+  if (EXCLUDED_ENV_EXAMPLES.has(base)) {
+    return false;
+  }
+  if (
+    base === '.env' ||
+    base.startsWith('.env.') ||
+    base === '.dev.vars' ||
+    base === '.npmrc' ||
+    base === '.pypirc' ||
+    base === 'docker-compose.override.yml' ||
+    base.endsWith('.local.json')
+  ) {
+    return true;
+  }
+
+  for (const pat of extraPatterns) {
+    const trimmed = pat.trim();
+    if (!trimmed) continue;
+    const regex = globToRegex(trimmed);
+    if (regex.test(base) || regex.test(normalized)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSafeJunkFile(relPath: string): boolean {
+  const base = path.posix.basename(relPath.replace(/\\/g, '/'));
+  return SAFE_JUNK_BASENAMES.has(base) || base.endsWith('.tsbuildinfo');
+}
+
+function isInsideRebuildableDir(relPath: string): boolean {
+  const parts = relPath.replace(/\\/g, '/').split('/');
+  return parts.some((part) => REBUILDABLE_DIR_NAMES.has(part));
+}
+
+export async function classifyIgnoredFiles(
+  repoPath: string,
+  extraVaultPatterns: string[] = []
+): Promise<{
+  vaultCandidates: IgnoredFileEntry[];
+  unaccountedIgnored: IgnoredFileEntry[];
+}> {
+  const res = await tryExecFile(
+    'git',
+    ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'],
+    { cwd: repoPath }
+  );
+
+  const vaultCandidates: IgnoredFileEntry[] = [];
+  const unaccountedIgnored: IgnoredFileEntry[] = [];
+
+  if (!res.ok || !res.stdout) {
+    return { vaultCandidates, unaccountedIgnored };
+  }
+
+  const rawEntries = res.stdout.split('\0').filter(Boolean);
+  for (const raw of rawEntries) {
+    const isDirHint = raw.endsWith('/');
+    const relPath = isDirHint ? raw.slice(0, -1) : raw;
+    if (!relPath) continue;
+
+    if (isInsideRebuildableDir(relPath) || isSafeJunkFile(relPath)) {
+      continue;
+    }
+
+    const absPath = path.join(repoPath, relPath);
+    let stat;
+    try {
+      stat = await fs.lstat(absPath);
+    } catch {
+      continue;
+    }
+
+    if (stat.isSymbolicLink()) continue;
+
+    if (stat.isDirectory()) {
+      // Check if directory contains vault candidates (e.g. a secrets/ or .env dir) or unaccounted files
+      const sizeBytes = await getDirectorySize(absPath);
+      unaccountedIgnored.push({ relPath, absPath, sizeBytes, isDir: true });
+      continue;
+    }
+
+    const sizeBytes = stat.size;
+    if (isVaultCandidatePath(relPath, extraVaultPatterns) && sizeBytes <= MAX_VAULT_FILE_BYTES) {
+      vaultCandidates.push({ relPath, absPath, sizeBytes, isDir: false });
+    } else {
+      unaccountedIgnored.push({ relPath, absPath, sizeBytes, isDir: false });
+    }
+  }
+
+  return { vaultCandidates, unaccountedIgnored };
+}
+
+export async function findOversizedFiles(
+  repoPath: string,
+  maxBytes: number
+): Promise<OversizedFileEntry[]> {
+  const oversized: OversizedFileEntry[] = [];
+
+  // Check tracked + untracked non-ignored files that would be pushed to GitHub
+  const res = await tryExecFile(
+    'git',
+    ['ls-files', '--cached', '--others', '--exclude-standard', '-z'],
+    { cwd: repoPath }
+  );
+
+  if (!res.ok) {
+    return oversized;
+  }
+
+  const relPaths = res.stdout.split('\0').filter(Boolean);
+  for (const relPath of relPaths) {
+    const absPath = path.join(repoPath, relPath);
+    try {
+      const stat = await fs.lstat(absPath);
+      if (stat.isFile() && !stat.isSymbolicLink() && stat.size > maxBytes) {
+        oversized.push({ relPath, sizeBytes: stat.size });
+      }
+    } catch {
+      // ignore deleted tracked files
+    }
+  }
+
+  return oversized.sort((a, b) => b.sizeBytes - a.sizeBytes);
+}
+
+export async function detectInstallCommand(
+  repoPath: string
+): Promise<{ cmd: string; args: string[]; label: string } | null> {
+  const checks: Array<{ file: string; cmd: string; args: string[]; label: string }> = [
+    { file: 'pnpm-lock.yaml', cmd: 'pnpm', args: ['install'], label: 'pnpm install' },
+    { file: 'bun.lock', cmd: 'bun', args: ['install'], label: 'bun install' },
+    { file: 'bun.lockb', cmd: 'bun', args: ['install'], label: 'bun install' },
+    { file: 'yarn.lock', cmd: 'yarn', args: ['install'], label: 'yarn install' },
+    { file: 'package-lock.json', cmd: 'npm', args: ['ci'], label: 'npm ci' },
+    { file: 'package.json', cmd: 'npm', args: ['install'], label: 'npm install' },
+    { file: 'uv.lock', cmd: 'uv', args: ['sync'], label: 'uv sync' },
+    { file: 'Cargo.toml', cmd: 'cargo', args: ['fetch'], label: 'cargo fetch' },
+  ];
+
+  for (const item of checks) {
+    try {
+      await fs.access(path.join(repoPath, item.file));
+      return { cmd: item.cmd, args: item.args, label: item.label };
+    } catch {
+      // continue
+    }
+  }
+  return null;
+}

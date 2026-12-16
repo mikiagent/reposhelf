@@ -1,0 +1,73 @@
+# RepoShelf
+
+**iCloud Smart Sync for GitHub repositories** — dehydrate build bloat, shelve messy work-in-progress + `.env` secrets to GitHub, and wake any project back on demand.
+
+When your Mac SSD fills up with dozens of coding projects, standard cloud drives corrupt `.git` internals and `node_modules`, while raw `git` forces you to manually commit, push, delete, and re-clone. **RepoShelf** bridges that gap with zero runtime dependencies.
+
+## The Three-State Model
+
+Every project in your workspace lives in one of three states (plus `cloud` for uncloned GitHub repos):
+
+1. **Active** — Full working copy on disk, dependencies installed, ready to run.
+2. **Dehydrated** — Source code stays local and searchable, while verified rebuildable bloat (`node_modules`, `.venv`, `target/`, `.next/`, `build/`, `dist/`, etc.) is stripped. Often frees 80–95% of disk space without touching GitHub.
+3. **Shelved** — Everything is safely pushed to GitHub (including dirty/untracked WIP via a non-destructive snapshot ref) and `.env` / local secrets are encrypted into a tiny local AES-256-GCM vault. The local folder is replaced with a lightweight `.reposhelf.json` stub (or removed with `--no-stub`) and can be woken up anytime.
+
+## Safety Guarantees
+
+RepoShelf is designed around strict data-loss prevention:
+
+- **Never touches your `.git/index`** when snapshotting uncommitted work (uses a temporary `GIT_INDEX_FILE`).
+- **Verifies remote SHA via `git ls-remote`** before deleting any local files.
+- **Refuses to shelve** if non-ignored files exceed GitHub's file size limit (default 95 MB) or if unaccounted ignored files (e.g. local `.sqlite` databases, `.glb` assets) are present (unless `--force` is explicitly passed).
+- **Encrypted local vault** — `.env*`, `.dev.vars`, `.npmrc`, etc. are compressed, encrypted with AES-256-GCM (master key stored in macOS Keychain or `0600` key file), and verified by SHA-256 round-trip before local deletion.
+- **Never deletes tracked directories** during `dehydrate` — checks `git ls-files` on every candidate artifact folder.
+- **Atomic `wake`** — clones into a sibling staging directory first, restores WIP + `.env`, and only replaces the stub once everything succeeds.
+
+## Quick Start
+
+```bash
+git clone https://github.com/mikiagent/reposhelf.git
+cd reposhelf
+npm install
+npm run build
+npm link   # optional: installs `reposhelf` globally
+```
+
+Initialize your workspace directory and inspect disk usage:
+
+```bash
+reposhelf init ~/Documents/code
+reposhelf status
+```
+
+Launch the local web dashboard:
+
+```bash
+reposhelf ui
+```
+
+## CLI Reference
+
+| Command | Description |
+| :--- | :--- |
+| `reposhelf init [dir]` | Add a workspace root directory to `~/.reposhelf/config.json` |
+| `reposhelf status` (`ls`) | List active, dehydrated, shelved, and GitHub cloud projects with disk & bloat sizes |
+| `reposhelf dehydrate <target\|--all>` | Strip rebuildable build/dependency folders (supports `--dry-run`) |
+| `reposhelf shelve <target>` | Snapshot WIP + `.env` vault, verify remote SHA, and free disk space |
+| `reposhelf wake <target>` | Restore a shelved/cloud repo via partial clone (`--filter=blob:none`), WIP, and `.env` |
+| `reposhelf browse <repo> [path]` | Peek at files or folders on GitHub without cloning |
+| `reposhelf vault <list\|inspect\|delete>` | Manage local encrypted `.env` vaults |
+| `reposhelf ui [--port 4747]` | Start the local web dashboard on `127.0.0.1` |
+| `reposhelf doctor` | Check `git`, `gh` CLI auth, Keychain/vault status, and configured roots |
+
+## How It Compares
+
+| Tool | Build Bloat Cleanup | Lossless Dirty WIP | `.env` Secret Vault | Remote Peek |
+| :--- | :---: | :---: | :---: | :---: |
+| `kondo` / `npkill` | Yes | No | No | No |
+| `rererepo` / `ghq` | No | No | No | No |
+| **RepoShelf** | **Yes (`dehydrate`)** | **Yes (`shelve`/`wake`)** | **Yes (AES-256-GCM)** | **Yes (`browse`)** |
+
+## License
+
+MIT © 2026 Milan Kinzy

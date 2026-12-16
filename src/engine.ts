@@ -1,0 +1,798 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  classifyIgnoredFiles,
+  detectInstallCommand,
+  findOversizedFiles,
+  findRebuildableArtifacts,
+  getDirectorySize,
+} from './artifacts.js';
+import {
+  isStubDirectory,
+  loadConfig,
+  loadRegistry,
+  makeRepoKey,
+  readStubManifest,
+  STUB_FILE_NAME,
+  STUB_README_NAME,
+  upsertRegistryEntry,
+  writeStubFiles,
+} from './config.js';
+import { execFileAsync } from './exec.js';
+import {
+  addRemote,
+  checkoutBranch,
+  clonePartialWithFallback,
+  createAndPushWipSnapshot,
+  inspectGitRepo,
+  isGitRepository,
+  pushBranchAndVerify,
+  restoreWipSnapshot,
+  verifyRemoteRefSha,
+} from './git.js';
+import {
+  createGitHubRepo,
+  getGitHubRepo,
+  isGhAvailable,
+  listGitHubRepos,
+  type GitHubRepoItem,
+} from './github.js';
+import type {
+  DehydratePlan,
+  DehydrateResult,
+  ProjectInfo,
+  RepoState,
+  ScanSummary,
+  ShelveGitAction,
+  ShelveOptions,
+  ShelvePlan,
+  ShelveResult,
+  StubManifest,
+  VaultSummary,
+  WakeOptions,
+  WakeResult,
+} from './types.js';
+import { inspectVault, listVaults, packAndVerifyVault, restoreVault } from './vault.js';
+
+function formatDirtySummary(staged: number, modified: number, untracked: number): string | null {
+  const parts: string[] = [];
+  if (staged > 0) parts.push(`${staged} staged`);
+  if (modified > 0) parts.push(`${modified} modified`);
+  if (untracked > 0) parts.push(`${untracked} untracked`);
+  return parts.length > 0 ? parts.join(', ') : null;
+}
+
+export async function resolveEffectiveRoots(overrideRoots?: string[]): Promise<string[]> {
+  if (overrideRoots && overrideRoots.length > 0) {
+    return Array.from(new Set(overrideRoots.map((r) => path.resolve(r))));
+  }
+  const config = await loadConfig();
+  if (config.roots.length > 0) {
+    return config.roots;
+  }
+  return [process.cwd()];
+}
+
+export async function scanProjects(options: {
+  roots?: string[];
+  includeCloud?: boolean;
+  refreshCloud?: boolean;
+  sort?: 'size' | 'name' | 'recent';
+} = {}): Promise<ScanSummary> {
+  const roots = await resolveEffectiveRoots(options.roots);
+  const registry = await loadRegistry();
+  const vaults = await listVaults();
+  const vaultMap = new Map<string, VaultSummary>();
+  for (const v of vaults) {
+    vaultMap.set(v.repoKey, v);
+  }
+
+  const projects: ProjectInfo[] = [];
+  const seenRepoKeys = new Set<string>();
+  const seenPaths = new Set<string>();
+
+  for (const root of roots) {
+    let entries;
+    try {
+      entries = await fs.readdir(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      if (entry.name.startsWith('.')) continue;
+
+      const fullPath = path.join(root, entry.name);
+      if (seenPaths.has(fullPath)) continue;
+      seenPaths.add(fullPath);
+
+      const stub = await readStubManifest(fullPath);
+      const isStub = stub !== null && (await isStubDirectory(fullPath));
+
+      if (isStub && stub) {
+        seenRepoKeys.add(stub.repoKey);
+        const vault = vaultMap.get(stub.repoKey);
+        projects.push({
+          id: stub.repoKey,
+          name: stub.name,
+          repoKey: stub.repoKey,
+          state: 'shelved',
+          localPath: fullPath,
+          githubRepo: stub.githubRepo ?? null,
+          remoteUrl: stub.remoteUrl,
+          branch: stub.branch,
+          sizeBytes: 0,
+          reclaimableBytes: 0,
+          isDirty: stub.wipRef !== null,
+          dirtySummary: stub.wipRef ? 'WIP snapshot saved' : null,
+          unpushedCount: 0,
+          hasVault: Boolean(vault),
+          vaultFileCount: vault?.fileCount ?? stub.vaultedFiles.length,
+          lastModifiedAt: stub.shelvedAt,
+          description: null,
+          isPrivate: null,
+          stub,
+        });
+        continue;
+      }
+
+      const isGit = await isGitRepository(fullPath);
+      if (!isGit) continue;
+
+      const git = await inspectGitRepo(fullPath);
+      const repoKey = makeRepoKey({
+        githubRepo: git.githubRepo,
+        remoteUrl: git.remoteUrl,
+        name: entry.name,
+        localPath: fullPath,
+      });
+      seenRepoKeys.add(repoKey);
+
+      const [sizeBytes, artifacts, dirStat] = await Promise.all([
+        getDirectorySize(fullPath),
+        findRebuildableArtifacts(fullPath),
+        fs.stat(fullPath).catch(() => null),
+      ]);
+      const reclaimableBytes = artifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
+      const regEntry = registry.entries[repoKey];
+      const state: RepoState =
+        regEntry?.state === 'dehydrated' && reclaimableBytes === 0 ? 'dehydrated' : 'active';
+      const vault = vaultMap.get(repoKey);
+
+      projects.push({
+        id: repoKey,
+        name: entry.name,
+        repoKey,
+        state,
+        localPath: fullPath,
+        githubRepo: git.githubRepo,
+        remoteUrl: git.remoteUrl,
+        branch: git.branch,
+        sizeBytes,
+        reclaimableBytes,
+        isDirty: git.isDirty,
+        dirtySummary: formatDirtySummary(git.stagedCount, git.modifiedCount, git.untrackedCount),
+        unpushedCount: git.unpushedCount,
+        hasVault: Boolean(vault),
+        vaultFileCount: vault?.fileCount ?? 0,
+        lastModifiedAt: dirStat ? dirStat.mtime.toISOString() : null,
+        description: null,
+        isPrivate: null,
+        stub: null,
+      });
+    }
+  }
+
+  // Merge shelved entries from registry that have no local stub (--no-stub)
+  for (const reg of Object.values(registry.entries)) {
+    if (reg.state !== 'shelved' || seenRepoKeys.has(reg.repoKey)) continue;
+    seenRepoKeys.add(reg.repoKey);
+    const vault = vaultMap.get(reg.repoKey);
+    projects.push({
+      id: reg.repoKey,
+      name: reg.name,
+      repoKey: reg.repoKey,
+      state: 'shelved',
+      localPath: reg.localPath,
+      githubRepo: reg.githubRepo,
+      remoteUrl: reg.remoteUrl,
+      branch: reg.branch,
+      sizeBytes: 0,
+      reclaimableBytes: 0,
+      isDirty: reg.wipRef !== null,
+      dirtySummary: reg.wipRef ? 'WIP snapshot saved' : null,
+      unpushedCount: 0,
+      hasVault: Boolean(vault),
+      vaultFileCount: vault?.fileCount ?? 0,
+      lastModifiedAt: reg.updatedAt,
+      description: null,
+      isPrivate: null,
+      stub: null,
+    });
+  }
+
+  let ghAvailable = false;
+  let ghUser: string | null = null;
+  if (options.includeCloud !== false) {
+    ghAvailable = await isGhAvailable();
+    if (ghAvailable) {
+      const ghData = await listGitHubRepos({ refresh: options.refreshCloud });
+      ghUser = ghData.user;
+      const ghMap = new Map<string, GitHubRepoItem>();
+      for (const r of ghData.repos) {
+        ghMap.set(`gh:${r.nameWithOwner.toLowerCase()}`, r);
+      }
+
+      // Enrich existing local/shelved projects with GitHub metadata
+      for (const p of projects) {
+        const match = ghMap.get(p.repoKey);
+        if (match) {
+          p.description = match.description || null;
+          p.isPrivate = match.isPrivate;
+          if (!p.lastModifiedAt) {
+            p.lastModifiedAt = match.pushedAt;
+          }
+          ghMap.delete(p.repoKey);
+        }
+      }
+
+      // Add remaining cloud-only repos
+      for (const [repoKey, r] of ghMap.entries()) {
+        if (seenRepoKeys.has(repoKey)) continue;
+        const vault = vaultMap.get(repoKey);
+        projects.push({
+          id: repoKey,
+          name: r.name,
+          repoKey,
+          state: 'cloud',
+          localPath: null,
+          githubRepo: r.nameWithOwner,
+          remoteUrl: `${r.url}.git`,
+          branch: r.defaultBranch,
+          sizeBytes: 0,
+          reclaimableBytes: 0,
+          isDirty: false,
+          dirtySummary: null,
+          unpushedCount: 0,
+          hasVault: Boolean(vault),
+          vaultFileCount: vault?.fileCount ?? 0,
+          lastModifiedAt: r.pushedAt,
+          description: r.description || null,
+          isPrivate: r.isPrivate,
+          stub: null,
+        });
+      }
+    }
+  }
+
+  const sortMode = options.sort ?? 'size';
+  projects.sort((a, b) => {
+    if (sortMode === 'name') return a.name.localeCompare(b.name);
+    if (sortMode === 'recent') {
+      return (b.lastModifiedAt ?? '').localeCompare(a.lastModifiedAt ?? '');
+    }
+    // Default: local size desc, then reclaimable desc, then name
+    if (b.sizeBytes !== a.sizeBytes) return b.sizeBytes - a.sizeBytes;
+    return a.name.localeCompare(b.name);
+  });
+
+  const totals = {
+    totalLocalBytes: projects.reduce((acc, p) => acc + p.sizeBytes, 0),
+    totalReclaimableBytes: projects.reduce((acc, p) => acc + p.reclaimableBytes, 0),
+    activeCount: projects.filter((p) => p.state === 'active').length,
+    dehydratedCount: projects.filter((p) => p.state === 'dehydrated').length,
+    shelvedCount: projects.filter((p) => p.state === 'shelved').length,
+    cloudCount: projects.filter((p) => p.state === 'cloud').length,
+  };
+
+  return { projects, totals, roots, ghAvailable, ghUser };
+}
+
+export async function resolveLocalProjectPath(
+  target: string,
+  roots?: string[]
+): Promise<string> {
+  const direct = path.resolve(target);
+  try {
+    const stat = await fs.stat(direct);
+    if (stat.isDirectory()) return direct;
+  } catch {
+    // try searching configured roots
+  }
+
+  const effectiveRoots = await resolveEffectiveRoots(roots);
+  for (const root of effectiveRoots) {
+    const candidate = path.join(root, target);
+    try {
+      const stat = await fs.stat(candidate);
+      if (stat.isDirectory()) return candidate;
+    } catch {
+      // continue
+    }
+  }
+
+  throw new Error(`Could not find project directory "${target}".`);
+}
+
+export async function planDehydrate(targetPath: string): Promise<DehydratePlan> {
+  const resolved = path.resolve(targetPath);
+  const isGit = await isGitRepository(resolved);
+  if (!isGit) {
+    throw new Error(`Not a Git repository: ${resolved}`);
+  }
+  const artifacts = await findRebuildableArtifacts(resolved);
+  const reclaimBytes = artifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
+  return {
+    targetPath: resolved,
+    name: path.basename(resolved),
+    artifacts,
+    reclaimBytes,
+  };
+}
+
+export async function executeDehydrate(
+  target: string,
+  options: { dryRun?: boolean; roots?: string[] } = {}
+): Promise<DehydrateResult> {
+  const resolved = await resolveLocalProjectPath(target, options.roots);
+  const plan = await planDehydrate(resolved);
+
+  if (!options.dryRun) {
+    for (const artifact of plan.artifacts) {
+      await fs.rm(artifact.absPath, { recursive: true, force: true });
+    }
+    const git = await inspectGitRepo(resolved);
+    const repoKey = makeRepoKey({
+      githubRepo: git.githubRepo,
+      remoteUrl: git.remoteUrl,
+      name: plan.name,
+      localPath: resolved,
+    });
+    await upsertRegistryEntry({
+      repoKey,
+      name: plan.name,
+      state: 'dehydrated',
+      localPath: resolved,
+      remoteUrl: git.remoteUrl,
+      githubRepo: git.githubRepo,
+      branch: git.branch,
+      baseSha: git.headSha,
+      wipRef: null,
+      wipSha: null,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  return {
+    targetPath: plan.targetPath,
+    name: plan.name,
+    removedArtifacts: plan.artifacts,
+    reclaimedBytes: plan.reclaimBytes,
+    dryRun: Boolean(options.dryRun),
+  };
+}
+
+export async function planShelve(
+  target: string,
+  options: ShelveOptions = {}
+): Promise<ShelvePlan> {
+  const resolved = await resolveLocalProjectPath(target, options.roots);
+  const name = path.basename(resolved);
+  if (await isStubDirectory(resolved)) {
+    throw new Error(`"${name}" is already shelved.`);
+  }
+  const git = await inspectGitRepo(resolved);
+  if (!git.isGitRepo) {
+    throw new Error(`Not a Git repository: ${resolved}`);
+  }
+
+  const config = await loadConfig();
+  const maxFileBytes = (options.maxFileSizeMb ?? config.maxFileSizeMb) * 1024 * 1024;
+  const repoKey = makeRepoKey({
+    githubRepo: git.githubRepo,
+    remoteUrl: git.remoteUrl,
+    name,
+    localPath: resolved,
+  });
+
+  const [localSizeBytes, reclaimableArtifacts, ignored, oversizedFiles] = await Promise.all([
+    getDirectorySize(resolved),
+    findRebuildableArtifacts(resolved),
+    classifyIgnoredFiles(resolved, config.extraVaultPatterns),
+    findOversizedFiles(resolved, maxFileBytes),
+  ]);
+
+  const blockers: string[] = [];
+  const warnings: string[] = [];
+
+  if (!git.remoteUrl && !options.createRepo) {
+    blockers.push('No Git remote configured. Push to GitHub or pass --create-repo to create one.');
+  }
+
+  if (oversizedFiles.length > 0) {
+    blockers.push(
+      `${oversizedFiles.length} file(s) exceed ${options.maxFileSizeMb ?? config.maxFileSizeMb} MB GitHub limit: ${oversizedFiles
+        .map((f) => f.relPath)
+        .join(', ')}`
+    );
+  }
+
+  if (ignored.unaccountedIgnored.length > 0 && !options.force) {
+    blockers.push(
+      `${ignored.unaccountedIgnored.length} ignored file/dir(s) are not rebuildable artifacts or vault secrets (${ignored.unaccountedIgnored
+        .slice(0, 5)
+        .map((f) => f.relPath)
+        .join(', ')}). Pass --force to discard them or add patterns to config.`
+    );
+  } else if (ignored.unaccountedIgnored.length > 0 && options.force) {
+    warnings.push(
+      `--force enabled: ${ignored.unaccountedIgnored.length} unaccounted ignored item(s) will be discarded.`
+    );
+  }
+
+  let gitAction: ShelveGitAction = 'already-synced';
+  if (!git.remoteUrl && options.createRepo) {
+    gitAction = 'create-and-push';
+  } else if (git.isDirty || !git.headSha) {
+    gitAction = 'wip-snapshot';
+  } else if (git.unpushedCount > 0 || !git.isHeadOnRemote) {
+    gitAction = options.wipOnly ? 'wip-snapshot' : 'push-branch';
+  }
+
+  return {
+    targetPath: resolved,
+    name,
+    repoKey,
+    branch: git.branch,
+    headSha: git.headSha,
+    remoteUrl: git.remoteUrl,
+    githubRepo: git.githubRepo,
+    gitAction,
+    localSizeBytes,
+    reclaimableArtifacts,
+    vaultCandidates: ignored.vaultCandidates,
+    unaccountedIgnored: ignored.unaccountedIgnored,
+    oversizedFiles,
+    blockers,
+    warnings,
+    canProceed: blockers.length === 0,
+    willCreateStub: options.noStub ? false : config.defaultStub,
+  };
+}
+
+export async function executeShelve(
+  target: string,
+  options: ShelveOptions = {}
+): Promise<ShelveResult> {
+  const plan = await planShelve(target, options);
+  if (!plan.canProceed) {
+    throw new Error(`Shelve blocked:\n- ${plan.blockers.join('\n- ')}`);
+  }
+
+  if (options.dryRun) {
+    return {
+      plan,
+      executed: false,
+      wipRef: null,
+      wipSha: null,
+      vaultSummary: null,
+      freedBytes: plan.localSizeBytes,
+      stubPath: null,
+    };
+  }
+
+  let remoteUrl = plan.remoteUrl;
+  let githubRepo = plan.githubRepo;
+  let repoKey = plan.repoKey;
+  const remoteName = 'origin';
+
+  if (plan.gitAction === 'create-and-push') {
+    const created = await createGitHubRepo(plan.name, { isPrivate: !options.isPublic });
+    await addRemote(plan.targetPath, remoteName, created.cloneUrl);
+    remoteUrl = created.cloneUrl;
+    githubRepo = created.nameWithOwner;
+    repoKey = makeRepoKey({ githubRepo, remoteUrl, name: plan.name, localPath: plan.targetPath });
+  }
+
+  if (!remoteUrl) {
+    throw new Error('Remote URL is missing after planning.');
+  }
+
+  // 1. Pack and verify encrypted vault BEFORE touching remote or local files
+  let vaultSummary: VaultSummary | null = null;
+  if (plan.vaultCandidates.length > 0) {
+    vaultSummary = await packAndVerifyVault(
+      repoKey,
+      plan.targetPath,
+      plan.vaultCandidates.map((f) => f.relPath)
+    );
+  }
+
+  // 2. Push & verify remote SHA BEFORE deleting local files
+  let wipRef: string | null = null;
+  let wipSha: string | null = null;
+
+  if (plan.gitAction === 'wip-snapshot' || plan.gitAction === 'create-and-push') {
+    const git = await inspectGitRepo(plan.targetPath);
+    if (git.isDirty || !git.headSha || options.wipOnly) {
+      const snap = await createAndPushWipSnapshot(
+        plan.targetPath,
+        git.remoteName ?? remoteName,
+        plan.branch,
+        git.headSha
+      );
+      wipRef = snap.wipRef;
+      wipSha = snap.wipSha;
+    } else if (git.headSha) {
+      await pushBranchAndVerify(
+        plan.targetPath,
+        git.remoteName ?? remoteName,
+        plan.branch,
+        git.headSha
+      );
+    }
+  } else if (plan.gitAction === 'push-branch' && plan.headSha) {
+    const git = await inspectGitRepo(plan.targetPath);
+    try {
+      await pushBranchAndVerify(
+        plan.targetPath,
+        git.remoteName ?? remoteName,
+        plan.branch,
+        plan.headSha
+      );
+    } catch {
+      // Fallback to non-destructive WIP snapshot if fast-forward push fails
+      const snap = await createAndPushWipSnapshot(
+        plan.targetPath,
+        git.remoteName ?? remoteName,
+        plan.branch,
+        plan.headSha
+      );
+      wipRef = snap.wipRef;
+      wipSha = snap.wipSha;
+    }
+  } else if (plan.gitAction === 'already-synced' && plan.headSha) {
+    const git = await inspectGitRepo(plan.targetPath);
+    // Double check remote actually has our commit
+    const refCheck = await verifyRemoteRefSha(
+      plan.targetPath,
+      git.remoteName ?? remoteName,
+      `refs/heads/${plan.branch}`,
+      plan.headSha
+    ).then(() => true).catch(() => false);
+
+    if (!refCheck) {
+      const snap = await createAndPushWipSnapshot(
+        plan.targetPath,
+        git.remoteName ?? remoteName,
+        plan.branch,
+        plan.headSha
+      );
+      wipRef = snap.wipRef;
+      wipSha = snap.wipSha;
+    }
+  }
+
+  // 3. Safely remove local contents and leave lightweight stub (or delete directory)
+  let stubPath: string | null = null;
+  if (plan.willCreateStub) {
+    const entries = await fs.readdir(plan.targetPath);
+    for (const entry of entries) {
+      await fs.rm(path.join(plan.targetPath, entry), { recursive: true, force: true });
+    }
+    const manifest: StubManifest = {
+      version: 1,
+      name: plan.name,
+      repoKey,
+      remoteUrl,
+      githubRepo: githubRepo ?? undefined,
+      branch: plan.branch,
+      baseSha: plan.headSha,
+      wipRef,
+      wipSha,
+      vaultedFiles: vaultSummary ? vaultSummary.files.map((f) => f.relPath) : [],
+      shelvedAt: new Date().toISOString(),
+      hostname: os.hostname(),
+      previousSizeBytes: plan.localSizeBytes,
+    };
+    await writeStubFiles(plan.targetPath, manifest);
+    stubPath = plan.targetPath;
+  } else {
+    await fs.rm(plan.targetPath, { recursive: true, force: true });
+  }
+
+  await upsertRegistryEntry({
+    repoKey,
+    name: plan.name,
+    state: 'shelved',
+    localPath: plan.targetPath,
+    remoteUrl,
+    githubRepo,
+    branch: plan.branch,
+    baseSha: plan.headSha,
+    wipRef,
+    wipSha,
+    updatedAt: new Date().toISOString(),
+    previousSizeBytes: plan.localSizeBytes,
+  });
+
+  return {
+    plan,
+    executed: true,
+    wipRef,
+    wipSha,
+    vaultSummary,
+    freedBytes: plan.localSizeBytes,
+    stubPath,
+  };
+}
+
+export async function executeWake(target: string, options: WakeOptions = {}): Promise<WakeResult> {
+  const roots = await resolveEffectiveRoots(options.roots);
+  const registry = await loadRegistry();
+
+  let destPath: string | null = options.dir ? path.resolve(options.dir) : null;
+  let stub: StubManifest | null = null;
+  let remoteUrl: string | null = null;
+  let githubRepo: string | null = null;
+  let repoKey: string | null = null;
+  let name = path.basename(target);
+  let branch = 'main';
+  let baseSha: string | null = null;
+  let wipRef: string | null = null;
+
+  // 1. Check if target is a local stub directory
+  const maybeLocal = path.resolve(target);
+  if (await isStubDirectory(maybeLocal)) {
+    stub = await readStubManifest(maybeLocal);
+    if (!destPath) destPath = maybeLocal;
+  } else {
+    for (const root of roots) {
+      const candidate = path.join(root, target);
+      if (await isStubDirectory(candidate)) {
+        stub = await readStubManifest(candidate);
+        if (!destPath) destPath = candidate;
+        break;
+      }
+    }
+  }
+
+  if (stub) {
+    name = stub.name;
+    repoKey = stub.repoKey;
+    remoteUrl = stub.remoteUrl;
+    githubRepo = stub.githubRepo ?? null;
+    branch = stub.branch;
+    baseSha = stub.baseSha;
+    wipRef = stub.wipRef;
+  } else {
+    // 2. Search registry by name, repoKey, or githubRepo
+    const lowerTarget = target.toLowerCase();
+    const regMatch = Object.values(registry.entries).find(
+      (e) =>
+        e.repoKey === target ||
+        e.name.toLowerCase() === lowerTarget ||
+        (e.githubRepo && e.githubRepo.toLowerCase() === lowerTarget)
+    );
+    if (regMatch) {
+      name = regMatch.name;
+      repoKey = regMatch.repoKey;
+      remoteUrl = regMatch.remoteUrl;
+      githubRepo = regMatch.githubRepo;
+      branch = regMatch.branch ?? 'main';
+      baseSha = regMatch.baseSha;
+      wipRef = regMatch.wipRef;
+      if (!destPath) {
+        destPath = regMatch.localPath ?? path.join(roots[0], name);
+      }
+    }
+  }
+
+  // 3. Fallback to GitHub lookup via gh CLI
+  if (!remoteUrl) {
+    const ghRepo = await getGitHubRepo(target);
+    if (!ghRepo) {
+      throw new Error(`Could not resolve "${target}" as a local stub, registry entry, or GitHub repo.`);
+    }
+    name = ghRepo.name;
+    githubRepo = ghRepo.nameWithOwner;
+    remoteUrl = `${ghRepo.url}.git`;
+    branch = ghRepo.defaultBranch;
+    repoKey = makeRepoKey({ githubRepo, remoteUrl, name });
+    if (!destPath) {
+      destPath = path.join(roots[0], name);
+    }
+  }
+
+  if (!destPath || !repoKey) {
+    throw new Error(`Could not determine destination path for "${target}".`);
+  }
+
+  // Ensure destPath is either non-existent or a stub directory
+  let replacingStub = false;
+  try {
+    await fs.stat(destPath);
+    if (await isStubDirectory(destPath)) {
+      replacingStub = true;
+    } else {
+      throw new Error(`Destination already exists and is not a RepoShelf stub: ${destPath}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw err;
+    }
+  }
+
+  const parentDir = path.dirname(destPath);
+  await fs.mkdir(parentDir, { recursive: true });
+  const stagingDir = path.join(
+    parentDir,
+    `.${path.basename(destPath)}.reposhelf-waking-${crypto.randomBytes(4).toString('hex')}`
+  );
+
+  try {
+    await clonePartialWithFallback(remoteUrl, stagingDir, Boolean(options.fullClone));
+
+    let restoredWip = false;
+    if (wipRef) {
+      await restoreWipSnapshot(stagingDir, wipRef, branch, baseSha);
+      restoredWip = true;
+    } else {
+      await checkoutBranch(stagingDir, branch, baseSha);
+    }
+
+    const restoredVaultFiles = await restoreVault(repoKey, stagingDir);
+
+    if (replacingStub) {
+      await fs.rm(path.join(destPath, STUB_FILE_NAME), { force: true });
+      await fs.rm(path.join(destPath, STUB_README_NAME), { force: true });
+      await fs.rm(destPath, { recursive: true, force: true });
+    }
+    await fs.rename(stagingDir, destPath);
+
+    let installedDeps: string | null = null;
+    if (options.install) {
+      const installCmd = await detectInstallCommand(destPath);
+      if (installCmd) {
+        await execFileAsync(installCmd.cmd, installCmd.args, { cwd: destPath });
+        installedDeps = installCmd.label;
+      }
+    }
+
+    const sizeBytes = await getDirectorySize(destPath);
+    await upsertRegistryEntry({
+      repoKey,
+      name,
+      state: 'active',
+      localPath: destPath,
+      remoteUrl,
+      githubRepo,
+      branch,
+      baseSha,
+      wipRef: null,
+      wipSha: null,
+      updatedAt: new Date().toISOString(),
+    });
+
+    return {
+      name,
+      repoKey,
+      destPath,
+      branch,
+      restoredWip,
+      restoredVaultFiles,
+      installedDeps,
+      sizeBytes,
+    };
+  } catch (err) {
+    await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+export async function getVaultForProject(repoKey: string): Promise<VaultSummary | null> {
+  return inspectVault(repoKey);
+}

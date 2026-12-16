@@ -1,0 +1,206 @@
+export type RepoState = 'active' | 'dehydrated' | 'shelved' | 'cloud';
+
+export interface StubManifest {
+  version: 1;
+  name: string;
+  repoKey: string;
+  remoteUrl: string;
+  githubRepo?: string;
+  branch: string;
+  baseSha: string | null;
+  wipRef: string | null;
+  wipSha: string | null;
+  vaultedFiles: string[];
+  shelvedAt: string;
+  hostname: string;
+  previousSizeBytes: number;
+}
+
+export interface VaultFileMeta {
+  relPath: string;
+  sizeBytes: number;
+  sha256: string;
+  mode: number;
+}
+
+export interface VaultSummary {
+  repoKey: string;
+  fileCount: number;
+  totalBytes: number;
+  updatedAt: string;
+  files: VaultFileMeta[];
+}
+
+export interface ArtifactEntry {
+  relPath: string;
+  absPath: string;
+  sizeBytes: number;
+}
+
+export interface IgnoredFileEntry {
+  relPath: string;
+  absPath: string;
+  sizeBytes: number;
+  isDir: boolean;
+}
+
+export interface OversizedFileEntry {
+  relPath: string;
+  sizeBytes: number;
+}
+
+export interface GitInspection {
+  isGitRepo: boolean;
+  branch: string;
+  headSha: string | null;
+  remoteName: string | null;
+  remoteUrl: string | null;
+  githubRepo: string | null;
+  stagedCount: number;
+  modifiedCount: number;
+  untrackedCount: number;
+  unpushedCount: number;
+  isHeadOnRemote: boolean;
+  isDirty: boolean;
+}
+
+export interface ProjectInfo {
+  id: string;
+  name: string;
+  repoKey: string;
+  state: RepoState;
+  localPath: string | null;
+  githubRepo: string | null;
+  remoteUrl: string | null;
+  branch: string | null;
+  sizeBytes: number;
+  reclaimableBytes: number;
+  isDirty: boolean;
+  dirtySummary: string | null;
+  unpushedCount: number;
+  hasVault: boolean;
+  vaultFileCount: number;
+  lastModifiedAt: string | null;
+  description: string | null;
+  isPrivate: boolean | null;
+  stub: StubManifest | null;
+}
+
+export interface ScanSummary {
+  projects: ProjectInfo[];
+  totals: {
+    totalLocalBytes: number;
+    totalReclaimableBytes: number;
+    activeCount: number;
+    dehydratedCount: number;
+    shelvedCount: number;
+    cloudCount: number;
+  };
+  roots: string[];
+  ghAvailable: boolean;
+  ghUser: string | null;
+}
+
+export interface DehydratePlan {
+  targetPath: string;
+  name: string;
+  artifacts: ArtifactEntry[];
+  reclaimBytes: number;
+}
+
+export interface DehydrateResult {
+  targetPath: string;
+  name: string;
+  removedArtifacts: ArtifactEntry[];
+  reclaimedBytes: number;
+  dryRun: boolean;
+}
+
+export type ShelveGitAction = 'already-synced' | 'push-branch' | 'wip-snapshot' | 'create-and-push';
+
+export interface ShelvePlan {
+  targetPath: string;
+  name: string;
+  repoKey: string;
+  branch: string;
+  headSha: string | null;
+  remoteUrl: string | null;
+  githubRepo: string | null;
+  gitAction: ShelveGitAction;
+  localSizeBytes: number;
+  reclaimableArtifacts: ArtifactEntry[];
+  vaultCandidates: IgnoredFileEntry[];
+  unaccountedIgnored: IgnoredFileEntry[];
+  oversizedFiles: OversizedFileEntry[];
+  blockers: string[];
+  warnings: string[];
+  canProceed: boolean;
+  willCreateStub: boolean;
+}
+
+export interface ShelveOptions {
+  dryRun?: boolean;
+  force?: boolean;
+  noStub?: boolean;
+  createRepo?: boolean;
+  isPublic?: boolean;
+  wipOnly?: boolean;
+  maxFileSizeMb?: number;
+  roots?: string[];
+}
+
+export interface ShelveResult {
+  plan: ShelvePlan;
+  executed: boolean;
+  wipRef: string | null;
+  wipSha: string | null;
+  vaultSummary: VaultSummary | null;
+  freedBytes: number;
+  stubPath: string | null;
+}
+
+export interface WakeOptions {
+  dir?: string;
+  install?: boolean;
+  fullClone?: boolean;
+  roots?: string[];
+}
+
+export interface WakeResult {
+  name: string;
+  repoKey: string;
+  destPath: string;
+  branch: string;
+  restoredWip: boolean;
+  restoredVaultFiles: string[];
+  installedDeps: string | null;
+  sizeBytes: number;
+}
+
+export interface ReposhelfConfig {
+  version: 1;
+  roots: string[];
+  extraVaultPatterns: string[];
+  maxFileSizeMb: number;
+  defaultStub: boolean;
+}
+
+export interface RegistryEntry {
+  repoKey: string;
+  name: string;
+  state: RepoState;
+  localPath: string | null;
+  remoteUrl: string | null;
+  githubRepo: string | null;
+  branch: string | null;
+  baseSha: string | null;
+  wipRef: string | null;
+  wipSha: string | null;
+  updatedAt: string;
+  previousSizeBytes?: number;
+}
+
+export interface RegistryData {
+  version: 1;
+  entries: Record<string, RegistryEntry>;
+}

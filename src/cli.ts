@@ -1,0 +1,464 @@
+#!/usr/bin/env node
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { addWorkspaceRoot, getReposhelfHome, loadConfig } from './config.js';
+import {
+  executeDehydrate,
+  executeShelve,
+  executeWake,
+  planShelve,
+  resolveEffectiveRoots,
+  scanProjects,
+} from './engine.js';
+import { tryExecFile } from './exec.js';
+import { c, formatBytes, renderProjectTable } from './format.js';
+import { browseGitHubPath, getGhAuthUser, isGhAvailable } from './github.js';
+import { startUiServer } from './ui/server.js';
+import { deleteVault, inspectVault, isKeychainBacked, listVaults } from './vault.js';
+
+const VERSION = '0.1.0';
+
+interface ParsedArgs {
+  positional: string[];
+  flags: Record<string, string | boolean>;
+}
+
+function parseArgv(argv: string[]): ParsedArgs {
+  const positional: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--') {
+      positional.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg.startsWith('--')) {
+      const eqIdx = arg.indexOf('=');
+      if (eqIdx !== -1) {
+        flags[arg.slice(2, eqIdx)] = arg.slice(eqIdx + 1);
+      } else {
+        const key = arg.slice(2);
+        const next = argv[i + 1];
+        if (next && !next.startsWith('-') && ['root', 'dir', 'port', 'sort'].includes(key)) {
+          flags[key] = next;
+          i += 1;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else if (arg === '-h') {
+      flags.help = true;
+    } else if (arg === '-v') {
+      flags.version = true;
+    } else {
+      positional.push(arg);
+    }
+  }
+
+  return { positional, flags };
+}
+
+function printHelp(): void {
+  console.log(`
+${c('bold', 'RepoShelf')} v${VERSION} — iCloud Smart Sync for GitHub repositories
+
+${c('bold', 'USAGE')}
+  reposhelf <command> [options]
+
+${c('bold', 'COMMANDS')}
+  init [dir]                 Add workspace directory to RepoShelf config (default: cwd)
+  status | ls                Show local, dehydrated, shelved, and GitHub cloud projects
+  dehydrate <target|--all>   Strip rebuildable bloat (node_modules, .venv, target/, etc.)
+  shelve <target>            Safely snapshot WIP + .env vault to GitHub, then free disk
+  wake <target>              Restore a shelved/cloud repo with partial clone + WIP + .env
+  browse <repo> [subpath]    Inspect files on GitHub without cloning
+  vault <list|inspect|delete> [repoKey]
+                             Manage local AES-256-GCM encrypted .env vaults
+  ui                         Launch the local web dashboard (http://127.0.0.1:4747)
+  doctor                     Check git, gh CLI auth, keychain/vault, and workspace roots
+
+${c('bold', 'COMMON OPTIONS')}
+  --root <dir>               Override workspace root directory
+  --dry-run                  Preview changes without deleting or pushing anything
+  --force                    Discard unaccounted ignored files during shelve
+  --no-stub                  Remove folder completely instead of leaving a .reposhelf.json stub
+  --create-repo              Create a private GitHub repo if project has no remote
+  --public                   Use with --create-repo to create a public GitHub repo
+  --install                  Auto-run package manager install after wake
+  --full                     Perform a full clone instead of --filter=blob:none on wake
+  --local-only               Skip GitHub cloud repo listing in status
+  --refresh                  Bypass 5-minute GitHub repo cache
+  --json                     Output machine-readable JSON
+  --port <num>               Port for web dashboard (default: 4747)
+  --no-open                  Do not auto-open browser on ui start
+`);
+}
+
+async function cmdInit(args: ParsedArgs): Promise<void> {
+  const targetDir = args.positional[0] ?? process.cwd();
+  const config = await addWorkspaceRoot(targetDir);
+  console.log(c('green', `✓ Added workspace root: ${path.resolve(targetDir)}`));
+  console.log(c('dim', `Configured roots (${config.roots.length}): ${config.roots.join(', ')}`));
+  console.log(c('dim', `Run "reposhelf status" or "reposhelf ui" to inspect your projects.`));
+}
+
+async function cmdStatus(args: ParsedArgs): Promise<void> {
+  const rootFlag = typeof args.flags.root === 'string' ? [args.flags.root] : undefined;
+  const includeCloud = args.flags['local-only'] ? false : true;
+  const refreshCloud = Boolean(args.flags.refresh);
+  const sort =
+    args.flags.sort === 'name' || args.flags.sort === 'recent' ? args.flags.sort : 'size';
+
+  const summary = await scanProjects({ roots: rootFlag, includeCloud, refreshCloud, sort });
+
+  if (args.flags.json) {
+    console.log(JSON.stringify(summary, null, 2));
+    return;
+  }
+
+  console.log(
+    `\n${c('bold', 'RepoShelf Workspace')}  ${c('dim', summary.roots.join(', '))}`
+  );
+  if (summary.ghAvailable && summary.ghUser) {
+    console.log(c('dim', `GitHub: connected as @${summary.ghUser}`));
+  } else if (includeCloud) {
+    console.log(c('dim', 'GitHub: gh CLI not authenticated (showing local/shelved only)'));
+  }
+  console.log('');
+  console.log(renderProjectTable(summary.projects));
+  console.log('');
+  console.log(
+    `${c('bold', 'Summary:')} ${c('green', `${summary.totals.activeCount} active`)} · ` +
+      `${c('cyan', `${summary.totals.dehydratedCount} dehydrated`)} · ` +
+      `${c('yellow', `${summary.totals.shelvedCount} shelved`)} · ` +
+      `${c('gray', `${summary.totals.cloudCount} cloud`)}`
+  );
+  console.log(
+    `${c('bold', 'Disk:')}    ${formatBytes(summary.totals.totalLocalBytes)} used locally · ` +
+      `${c('magenta', formatBytes(summary.totals.totalReclaimableBytes))} reclaimable via dehydrate\n`
+  );
+}
+
+async function cmdDehydrate(args: ParsedArgs): Promise<void> {
+  const target = args.positional[0];
+  const rootFlag = typeof args.flags.root === 'string' ? [args.flags.root] : undefined;
+  const dryRun = Boolean(args.flags['dry-run']);
+
+  if (!target && !args.flags.all) {
+    throw new Error('Specify a project name/path or pass --all.');
+  }
+
+  if (args.flags.all) {
+    const summary = await scanProjects({ roots: rootFlag, includeCloud: false });
+    const candidates = summary.projects.filter(
+      (p) => p.localPath && p.state !== 'shelved' && p.reclaimableBytes > 0
+    );
+    if (candidates.length === 0) {
+      console.log(c('dim', 'No rebuildable bloat found across workspace.'));
+      return;
+    }
+    let total = 0;
+    for (const p of candidates) {
+      const res = await executeDehydrate(p.localPath!, { dryRun, roots: rootFlag });
+      total += res.reclaimedBytes;
+      console.log(
+        `${dryRun ? '[dry-run] ' : ''}${c('cyan', '✓')} ${res.name}: ${formatBytes(res.reclaimedBytes)} (${res.removedArtifacts.map((a) => a.relPath).join(', ')})`
+      );
+    }
+    console.log(
+      `\n${dryRun ? 'Would reclaim' : 'Reclaimed'} ${c('bold', formatBytes(total))} across ${candidates.length} project(s).`
+    );
+    return;
+  }
+
+  const res = await executeDehydrate(target, { dryRun, roots: rootFlag });
+  if (args.flags.json) {
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+  if (res.removedArtifacts.length === 0) {
+    console.log(c('dim', `${res.name}: already clean (0 B reclaimable).`));
+    return;
+  }
+  console.log(
+    `${dryRun ? '[dry-run] ' : ''}${c('cyan', '✓')} Dehydrated ${c('bold', res.name)} — ${dryRun ? 'would reclaim' : 'reclaimed'} ${formatBytes(res.reclaimedBytes)}`
+  );
+  for (const art of res.removedArtifacts) {
+    console.log(`  - ${art.relPath} (${formatBytes(art.sizeBytes)})`);
+  }
+}
+
+async function cmdShelve(args: ParsedArgs): Promise<void> {
+  const target = args.positional[0];
+  if (!target) {
+    throw new Error('Specify a project name or path to shelve.');
+  }
+  const rootFlag = typeof args.flags.root === 'string' ? [args.flags.root] : undefined;
+  const opts = {
+    dryRun: Boolean(args.flags['dry-run']),
+    force: Boolean(args.flags.force),
+    noStub: Boolean(args.flags['no-stub']),
+    createRepo: Boolean(args.flags['create-repo']),
+    isPublic: Boolean(args.flags.public),
+    wipOnly: Boolean(args.flags['wip-only']),
+    roots: rootFlag,
+  };
+
+  if (opts.dryRun) {
+    const plan = await planShelve(target, opts);
+    if (args.flags.json) {
+      console.log(JSON.stringify(plan, null, 2));
+      return;
+    }
+    console.log(`\n${c('bold', `Shelve Plan: ${plan.name}`)}`);
+    console.log(`  Local size:   ${formatBytes(plan.localSizeBytes)}`);
+    console.log(`  Git action:   ${plan.gitAction} (branch: ${plan.branch})`);
+    console.log(`  Remote:       ${plan.githubRepo ?? plan.remoteUrl ?? 'none'}`);
+    console.log(`  Vault files:  ${plan.vaultCandidates.map((f) => f.relPath).join(', ') || 'none'}`);
+    console.log(`  Create stub:  ${plan.willCreateStub ? 'yes (.reposhelf.json)' : 'no (--no-stub)'}`);
+    if (plan.blockers.length > 0) {
+      console.log(c('red', `\nBlockers:\n  - ${plan.blockers.join('\n  - ')}`));
+      process.exitCode = 1;
+    } else {
+      console.log(c('green', '\n✓ Ready to shelve. Re-run without --dry-run to execute.'));
+    }
+    return;
+  }
+
+  const res = await executeShelve(target, opts);
+  if (args.flags.json) {
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  console.log(c('green', `✓ Shelved ${res.plan.name} — freed ${formatBytes(res.freedBytes)}`));
+  if (res.wipRef) {
+    console.log(`  WIP snapshot: ${res.wipRef} (${res.wipSha?.slice(0, 8)})`);
+  }
+  if (res.vaultSummary) {
+    console.log(
+      `  Vaulted:      ${res.vaultSummary.fileCount} secret file(s) encrypted (${res.vaultSummary.files.map((f) => f.relPath).join(', ')})`
+    );
+  }
+  if (res.stubPath) {
+    console.log(`  Stub:         ${res.stubPath}`);
+  }
+  console.log(c('dim', `  Resume later: reposhelf wake "${res.plan.name}"`));
+}
+
+async function cmdWake(args: ParsedArgs): Promise<void> {
+  const target = args.positional[0];
+  if (!target) {
+    throw new Error('Specify a project name, stub path, or owner/repo to wake.');
+  }
+  const rootFlag = typeof args.flags.root === 'string' ? [args.flags.root] : undefined;
+  const res = await executeWake(target, {
+    dir: typeof args.flags.dir === 'string' ? args.flags.dir : undefined,
+    install: Boolean(args.flags.install),
+    fullClone: Boolean(args.flags.full),
+    roots: rootFlag,
+  });
+
+  if (args.flags.json) {
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  console.log(c('green', `✓ Woke ${res.name} at ${res.destPath} (${formatBytes(res.sizeBytes)})`));
+  console.log(`  Branch:   ${res.branch}`);
+  if (res.restoredWip) {
+    console.log(`  WIP:      Restored uncommitted working tree`);
+  }
+  if (res.restoredVaultFiles.length > 0) {
+    console.log(`  Vault:    Restored ${res.restoredVaultFiles.join(', ')}`);
+  }
+  if (res.installedDeps) {
+    console.log(`  Deps:     Installed via ${res.installedDeps}`);
+  }
+}
+
+async function cmdBrowse(args: ParsedArgs): Promise<void> {
+  const target = args.positional[0];
+  const subpath = args.positional[1] ?? '';
+  if (!target) {
+    throw new Error('Usage: reposhelf browse <owner/repo|name> [subpath]');
+  }
+
+  let repo = target;
+  if (!target.includes('/')) {
+    const summary = await scanProjects({ includeCloud: true });
+    const match = summary.projects.find(
+      (p) => p.name.toLowerCase() === target.toLowerCase() && p.githubRepo
+    );
+    if (!match?.githubRepo) {
+      throw new Error(`Could not resolve "${target}" to a GitHub owner/repo.`);
+    }
+    repo = match.githubRepo;
+  }
+
+  const result = await browseGitHubPath(repo, subpath);
+  if (args.flags.json) {
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+
+  if (result.kind === 'dir') {
+    console.log(`\n${c('bold', `${result.repo}/${result.path}`)}\n`);
+    for (const entry of result.entries) {
+      const icon = entry.type === 'dir' ? c('blue', 'dir ') : c('dim', 'file');
+      const size = entry.type === 'dir' ? '' : c('dim', ` (${formatBytes(entry.size)})`);
+      console.log(`  ${icon}  ${entry.name}${size}`);
+    }
+    console.log('');
+  } else {
+    console.log(c('dim', `--- ${result.repo}/${result.path} (${formatBytes(result.size)}) ---`));
+    console.log(result.content);
+    if (result.truncated) {
+      console.log(c('yellow', '\n[Preview truncated]'));
+    }
+  }
+}
+
+async function cmdVault(args: ParsedArgs): Promise<void> {
+  const sub = args.positional[0] ?? 'list';
+  const repoKey = args.positional[1];
+
+  if (sub === 'list') {
+    const vaults = await listVaults();
+    if (args.flags.json) {
+      console.log(JSON.stringify(vaults, null, 2));
+      return;
+    }
+    if (vaults.length === 0) {
+      console.log(c('dim', 'No encrypted vaults stored.'));
+      return;
+    }
+    for (const v of vaults) {
+      console.log(
+        `${c('bold', v.repoKey)} — ${v.fileCount} file(s), ${formatBytes(v.totalBytes)} (${v.files.map((f) => f.relPath).join(', ')})`
+      );
+    }
+    return;
+  }
+
+  if (!repoKey) {
+    throw new Error(`Usage: reposhelf vault ${sub} <repoKey>`);
+  }
+
+  if (sub === 'inspect') {
+    const v = await inspectVault(repoKey);
+    if (!v) throw new Error(`No vault found for ${repoKey}`);
+    console.log(JSON.stringify(v, null, 2));
+    return;
+  }
+
+  if (sub === 'delete') {
+    const ok = await deleteVault(repoKey);
+    console.log(ok ? c('green', `✓ Deleted vault for ${repoKey}`) : c('dim', 'Vault not found.'));
+    return;
+  }
+
+  throw new Error(`Unknown vault subcommand: ${sub}`);
+}
+
+async function cmdDoctor(): Promise<void> {
+  const gitVer = await tryExecFile('git', ['--version']);
+  const ghVer = await tryExecFile('gh', ['--version']);
+  const ghAuthed = await isGhAvailable();
+  const ghUser = ghAuthed ? await getGhAuthUser() : null;
+  const config = await loadConfig();
+  const roots = await resolveEffectiveRoots();
+  const vaults = await listVaults();
+  const keychain = await isKeychainBacked();
+
+  console.log(`\n${c('bold', 'RepoShelf Doctor')}\n`);
+  console.log(`  git:            ${gitVer.ok ? c('green', gitVer.stdout.trim()) : c('red', 'missing')}`);
+  console.log(
+    `  gh CLI:         ${ghVer.ok ? c('green', ghVer.stdout.trim().split('\n')[0]) : c('yellow', 'not installed')}`
+  );
+  console.log(
+    `  GitHub auth:    ${ghAuthed ? c('green', `authenticated as @${ghUser ?? 'unknown'}`) : c('yellow', 'not authenticated')}`
+  );
+  console.log(`  REPOSHELF_HOME: ${getReposhelfHome()}`);
+  console.log(
+    `  Vault master:   ${keychain ? c('green', 'macOS Keychain') : c('cyan', 'local master.key (0600)')}`
+  );
+  console.log(`  Vault count:    ${vaults.length}`);
+  console.log(`  Roots:          ${config.roots.length > 0 ? config.roots.join(', ') : `(none configured; fallback ${roots[0]})`}`);
+  console.log('');
+}
+
+async function cmdUi(args: ParsedArgs): Promise<void> {
+  const port = typeof args.flags.port === 'string' ? Number.parseInt(args.flags.port, 10) : 4747;
+  if (!Number.isFinite(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid port: ${args.flags.port}`);
+  }
+  const server = await startUiServer({ port });
+  console.log(c('green', `✓ RepoShelf dashboard running at ${server.url}`));
+  console.log(c('dim', '  Bound strictly to 127.0.0.1 with per-session CSRF token. Press Ctrl+C to stop.'));
+
+  if (!args.flags['no-open'] && process.platform === 'darwin') {
+    await tryExecFile('open', [server.url]);
+  } else if (!args.flags['no-open'] && process.platform === 'linux') {
+    await tryExecFile('xdg-open', [server.url]);
+  }
+}
+
+async function main(): Promise<void> {
+  const parsed = parseArgv(process.argv.slice(2));
+  const cmd = parsed.positional[0];
+
+  if (parsed.flags.version) {
+    console.log(VERSION);
+    return;
+  }
+
+  if (!cmd || parsed.flags.help || cmd === 'help') {
+    printHelp();
+    return;
+  }
+
+  const subArgs: ParsedArgs = {
+    positional: parsed.positional.slice(1),
+    flags: parsed.flags,
+  };
+
+  switch (cmd) {
+    case 'init':
+      await cmdInit(subArgs);
+      break;
+    case 'status':
+    case 'ls':
+      await cmdStatus(subArgs);
+      break;
+    case 'dehydrate':
+      await cmdDehydrate(subArgs);
+      break;
+    case 'shelve':
+      await cmdShelve(subArgs);
+      break;
+    case 'wake':
+      await cmdWake(subArgs);
+      break;
+    case 'browse':
+      await cmdBrowse(subArgs);
+      break;
+    case 'vault':
+      await cmdVault(subArgs);
+      break;
+    case 'doctor':
+      await cmdDoctor();
+      break;
+    case 'ui':
+      await cmdUi(subArgs);
+      break;
+    default:
+      throw new Error(`Unknown command "${cmd}". Run "reposhelf --help" for usage.`);
+  }
+}
+
+main().catch((err) => {
+  console.error(c('red', `Error: ${err instanceof Error ? err.message : String(err)}`));
+  process.exit(1);
+});
