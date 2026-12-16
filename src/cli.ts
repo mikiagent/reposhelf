@@ -20,7 +20,7 @@ import { getRustBinaryPath, isRustAccelerated } from './native.js';
 import { startUiServer } from './ui/server.js';
 import { deleteVault, inspectVault, isKeychainBacked, listVaults } from './vault.js';
 
-const VERSION = '0.8.3';
+const VERSION = '0.8.4';
 
 interface ParsedArgs {
   positional: string[];
@@ -260,6 +260,11 @@ async function cmdShelve(args: ParsedArgs): Promise<void> {
       : args.flags['exclude-large']
         ? 'exclude'
         : 'block';
+    const secretStrategy = args.flags['keep-secrets']
+      ? 'keep-local'
+      : args.flags['vault-secrets']
+        ? 'vault'
+        : undefined;
     const note = typeof args.flags.note === 'string' ? args.flags.note : undefined;
 
     if (dryRun) {
@@ -269,6 +274,7 @@ async function cmdShelve(args: ParsedArgs): Promise<void> {
         createRepo,
         force,
         largeFileStrategy,
+        secretStrategy,
       });
       if (args.flags.json) {
         console.log(JSON.stringify(plan, null, 2));
@@ -353,12 +359,17 @@ async function cmdShelve(args: ParsedArgs): Promise<void> {
       console.log(c('red', `\nBlockers:\n  - ${plan.blockers.join('\n  - ')}`));
       process.exitCode = 1;
     } else {
-      console.log(c('green', '\n✓ Ready to shelve. Re-run without --dry-run to execute.'));
+    console.log(c('green', '\n✓ Ready to shelve (secrets stay local on this Mac, never uploaded to GitHub). Re-run without --dry-run to execute.'));
     }
     return;
   }
 
-  const res = await executeShelve(target, opts);
+  const secretStrategy = args.flags['keep-secrets']
+    ? 'keep-local'
+    : args.flags['vault-secrets']
+      ? 'vault'
+      : undefined;
+  const res = await executeShelve(target, { ...opts, secretStrategy });
   if (args.flags.json) {
     console.log(JSON.stringify(res, null, 2));
     return;

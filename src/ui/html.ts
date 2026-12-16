@@ -1319,7 +1319,8 @@ export function renderDashboardHtml(sessionToken: string): string {
       }
     }
 
-    async function renderBatchModal(opts = { scope: 'unstarred', createRepo: true, force: false, largeFileStrategy: 'block', note: '' }) {
+    async function renderBatchModal(opts = { scope: 'unstarred', createRepo: true, force: false, largeFileStrategy: 'block', secretStrategy: 'keep-local', note: '' }) {
+      const secretStrat = opts.secretStrategy || 'keep-local';
       openModal('Batch Offload to GitHub', '<p style="color:var(--muted)">Running dry-run preflight across local branches…</p>', [
         { label: 'Cancel', onClick: closeModal }
       ]);
@@ -1328,7 +1329,8 @@ export function renderDashboardHtml(sessionToken: string): string {
         scope: opts.scope,
         createRepo: opts.createRepo,
         force: opts.force,
-        largeFileStrategy: opts.largeFileStrategy
+        largeFileStrategy: opts.largeFileStrategy,
+        secretStrategy: secretStrat
       });
 
       const readyGroup = [];
@@ -1430,6 +1432,16 @@ export function renderDashboardHtml(sessionToken: string): string {
           '<label for="batchNoteInput" style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px;">Shared handoff note for AI agents (written to <code>REPOSHELF_HANDOFF.md</code> on every offloaded branch)</label>' +
           '<input type="text" id="batchNoteInput" value="' + esc(opts.note || '') + '" placeholder="e.g. Offloading inactive branches; pick up from REPOSHELF_HANDOFF.md" style="width:100%;" />' +
         '</div>' +
+        '<div style="margin:10px 0 6px;padding:8px 10px;border-radius:8px;background:#111927;border:1px solid #263147;font-size:12px;color:var(--green);">' +
+          '🔒 <strong>Secrets stay 100% local on this Mac</strong> — <code>.env</code>, <code>.p8</code>, and key files are <strong>NEVER uploaded to GitHub</strong> (not even encrypted).' +
+        '</div>' +
+        '<div style="margin:10px 0 6px;">' +
+          '<label for="batchSecretStrategy" style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px;">Local secrets &amp; keys</label>' +
+          '<select id="batchSecretStrategy" style="width:100%;">' +
+            '<option value="keep-local" ' + (secretStrat === 'keep-local' ? 'selected' : '') + '>Keep secrets untouched in this folder (Recommended — local only)</option>' +
+            '<option value="vault" ' + (secretStrat === 'vault' ? 'selected' : '') + '>Encrypt into local ~/.reposhelf/vault (Mac Keychain — local only)</option>' +
+          '</select>' +
+        '</div>' +
         '<div style="margin:10px 0 6px;">' +
           '<label for="batchLargeStrategy" style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px;">Large files (&gt;95 MB)</label>' +
           '<select id="batchLargeStrategy" style="width:100%;">' +
@@ -1459,6 +1471,7 @@ export function renderDashboardHtml(sessionToken: string): string {
                 createRepo: opts.createRepo,
                 force: opts.force,
                 largeFileStrategy: opts.largeFileStrategy,
+                secretStrategy: secretStrat,
                 note: noteVal || undefined
               });
               openLiveJobModal('Offloading Branches to GitHub', jobId, async (ev) => {
@@ -1484,6 +1497,10 @@ export function renderDashboardHtml(sessionToken: string): string {
           const noteVal = document.getElementById('batchNoteInput')?.value || '';
           renderBatchModal({ ...opts, scope: t.dataset.scope, note: noteVal });
         });
+      });
+      document.getElementById('batchSecretStrategy').addEventListener('change', (e) => {
+        const noteVal = document.getElementById('batchNoteInput')?.value || '';
+        renderBatchModal({ ...opts, secretStrategy: e.target.value, note: noteVal });
       });
       document.getElementById('batchLargeStrategy').addEventListener('change', (e) => {
         const noteVal = document.getElementById('batchNoteInput')?.value || '';
@@ -1539,12 +1556,14 @@ export function renderDashboardHtml(sessionToken: string): string {
       }
     }
 
-    async function renderShelveModal(p, opts = { createRepo: true, force: false, largeFileStrategy: 'block' }) {
+    async function renderShelveModal(p, opts = { createRepo: true, force: false, largeFileStrategy: 'block', secretStrategy: 'keep-local' }) {
+      const secretStrat = opts.secretStrategy || 'keep-local';
       const plan = await apiPost('/api/shelve/plan', {
         target: p.localPath,
         createRepo: opts.createRepo,
         force: opts.force,
-        largeFileStrategy: opts.largeFileStrategy
+        largeFileStrategy: opts.largeFileStrategy,
+        secretStrategy: secretStrat
       });
 
       const ignoredHtml = plan.unaccountedIgnored.length
@@ -1605,13 +1624,25 @@ export function renderDashboardHtml(sessionToken: string): string {
         '<input type="text" id="shelveNoteInput" placeholder="e.g. Paused mid-refactor on armor hitboxes..." style="width:100%;" />' +
         '</div>';
 
+      const secretOpt =
+        '<div style="margin:10px 0 6px;padding:8px 10px;border-radius:8px;background:#111927;border:1px solid #263147;font-size:12px;color:var(--green);">' +
+          '🔒 <strong>Secrets stay 100% local on this Mac</strong> — <code>.env</code>, <code>.p8</code>, and key files are <strong>NEVER uploaded to GitHub</strong> (not even encrypted).' +
+        '</div>' +
+        '<div style="margin:10px 0 6px;">' +
+          '<label for="optSecretStrategy" style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px;">Local secrets &amp; keys</label>' +
+          '<select id="optSecretStrategy" style="width:100%;">' +
+            '<option value="keep-local" ' + (secretStrat === 'keep-local' ? 'selected' : '') + '>Keep secrets untouched in this folder (Recommended — local only)</option>' +
+            '<option value="vault" ' + (secretStrat === 'vault' ? 'selected' : '') + '>Encrypt into local ~/.reposhelf/vault (Mac Keychain — local only)</option>' +
+          '</select>' +
+        '</div>';
+
       const body =
         '<p><strong>Project:</strong> ' + esc(plan.name) + ' (' + fmtBytes(plan.localSizeBytes) + ')</p>' +
         '<p><strong>Git Action:</strong> ' + esc(plan.gitAction) + ' on branch <code>' + esc(plan.branch) + '</code></p>' +
         targetRefHtml +
-        '<p><strong>Vault Secrets:</strong> ' + (plan.vaultCandidates.length ? plan.vaultCandidates.map(f => esc(f.relPath)).join(', ') : 'none') + '</p>' +
+        '<p><strong>Local Secrets Detected:</strong> ' + (plan.vaultCandidates.length ? plan.vaultCandidates.map(f => esc(f.relPath)).join(', ') : 'none') + '</p>' +
         '<p><strong>Stub:</strong> ' + (plan.willCreateStub ? 'Leave .reposhelf.json stub' : 'Remove folder completely') + '</p>' +
-        ignoredHtml + oversizedHtml + largeStrategyOpt + noteOpt + createRepoOpt + forceOpt + blockersHtml;
+        secretOpt + ignoredHtml + oversizedHtml + largeStrategyOpt + noteOpt + createRepoOpt + forceOpt + blockersHtml;
 
       openModal('Shelve ' + p.name, body, [
         { label: 'Cancel', onClick: closeModal },
@@ -1631,6 +1662,7 @@ export function renderDashboardHtml(sessionToken: string): string {
                 createRepo: opts.createRepo,
                 force: opts.force,
                 largeFileStrategy: opts.largeFileStrategy,
+                secretStrategy: secretStrat,
                 note: noteVal || undefined
               });
               openLiveJobModal('Shelving ' + p.name + ' to GitHub', jobId, async (ev) => {
@@ -1647,6 +1679,10 @@ export function renderDashboardHtml(sessionToken: string): string {
         }
       ]);
 
+      const ssEl = document.getElementById('optSecretStrategy');
+      if (ssEl) {
+        ssEl.onchange = () => renderShelveModal(p, { ...opts, secretStrategy: ssEl.value });
+      }
       const lsEl = document.getElementById('optLargeStrategy');
       if (lsEl) {
         lsEl.onchange = () => renderShelveModal(p, { ...opts, largeFileStrategy: lsEl.value });
@@ -1668,7 +1704,7 @@ export function renderDashboardHtml(sessionToken: string): string {
         [{ label: 'Cancel', onClick: closeModal }]
       );
       try {
-        await renderShelveModal(p, { createRepo: true, force: false, largeFileStrategy: 'block' });
+        await renderShelveModal(p, { createRepo: true, force: false, largeFileStrategy: 'block', secretStrategy: 'keep-local' });
       } catch (err) {
         closeModal();
         showBanner('Shelve plan error: ' + err.message, 'error');

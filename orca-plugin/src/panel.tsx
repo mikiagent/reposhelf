@@ -309,14 +309,27 @@ export default function RepoShelfPanel() {
               <Badge tone="warning">{storage.shelvedCount} shelved</Badge>
               <Badge tone="neutral">{storage.cloudCount} cloud</Badge>
             </Row>
-            <Switch
-              label="Auto-hide shelved"
-              checked={snapshot.autoHideShelved}
-              onChange={(checked) => {
-                void plugin.request('reposhelf.setAutoHide', { enabled: checked }).then(() => refreshSnapshot());
-              }}
-            />
+            <Row gap="md" align="center" wrap>
+              <Switch
+                label="Keep keys in folder"
+                checked={snapshot.keepSecretsInFolder}
+                onChange={(checked) => {
+                  void plugin.request('reposhelf.setKeepSecrets', { enabled: checked }).then(() => refreshSnapshot());
+                }}
+              />
+              <Switch
+                label="Auto-hide shelved"
+                checked={snapshot.autoHideShelved}
+                onChange={(checked) => {
+                  void plugin.request('reposhelf.setAutoHide', { enabled: checked }).then(() => refreshSnapshot());
+                }}
+              />
+            </Row>
           </Row>
+
+          <Text size="sm">
+            🔒 Secrets (.env, .p8) stay local on this Mac — never uploaded to GitHub.
+          </Text>
         </Stack>
       </Card>
 

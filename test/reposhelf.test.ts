@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
-import { toggleStar } from '../src/config.js';
+import { isStubDirectory, toggleStar } from '../src/config.js';
 import {
   executeBatchShelve,
   executeDehydrate,
@@ -767,4 +767,70 @@ test('15. executeWake streams monotonic progress percentages and POST /api/wake/
   } finally {
     await server.close();
   }
+});
+
+test('16. keep-local secret strategy keeps .env, nested .env.local, and .p8 (0600) in stub folder and restores on wake', async () => {
+  const { repoDir, bareDir } = await createTempRepoWithRemote('keep-local-secrets');
+  await fs.mkdir(path.join(repoDir, 'apps', 'api'), { recursive: true });
+  await fs.writeFile(path.join(repoDir, 'apps', 'api', 'server.ts'), 'export const port = 3000;\n');
+  await fs.writeFile(
+    path.join(repoDir, '.gitignore'),
+    'node_modules/\n.env\n**/.env.local\n*.p8\n'
+  );
+  await git(repoDir, ['add', '.gitignore', 'apps/api/server.ts']);
+  await git(repoDir, ['commit', '-m', 'Add gitignore for secrets']);
+  await git(repoDir, ['push', 'origin', 'main']);
+
+  // Add secrets (root .env, nested apps/api/.env.local, and 0600 .p8) + node_modules + dirty WIP
+  await fs.writeFile(path.join(repoDir, '.env'), 'ROOT_SECRET=keep_me_local\n');
+  await fs.mkdir(path.join(repoDir, 'apps', 'api'), { recursive: true });
+  await fs.writeFile(path.join(repoDir, 'apps', 'api', '.env.local'), 'API_KEY=nested_secret\n');
+  const p8Path = path.join(repoDir, 'AuthKey.p8');
+  await fs.writeFile(p8Path, 'PRIVATE_P8_KEY', { mode: 0o600 });
+  await fs.chmod(p8Path, 0o600);
+  await fs.mkdir(path.join(repoDir, 'node_modules', 'dep'), { recursive: true });
+  await fs.writeFile(path.join(repoDir, 'node_modules', 'dep', 'index.js'), 'bloat');
+  await fs.writeFile(path.join(repoDir, 'index.ts'), 'export const keepLocal = true;\n');
+
+  const shelveRes = await executeShelve(repoDir, { secretStrategy: 'keep-local' });
+  assert.equal(shelveRes.executed, true);
+  assert.equal(shelveRes.vaultSummary, null);
+  assert.ok(shelveRes.keptLocalSecrets && shelveRes.keptLocalSecrets.length === 3);
+
+  // Stub folder still qualifies as stub, source/node_modules are gone, and secrets remain untouched in-place
+  assert.equal(await isStubDirectory(repoDir), true);
+  await assert.rejects(() => fs.stat(path.join(repoDir, 'index.ts')));
+  await assert.rejects(() => fs.stat(path.join(repoDir, 'node_modules')));
+  assert.equal(await fs.readFile(path.join(repoDir, '.env'), 'utf8'), 'ROOT_SECRET=keep_me_local\n');
+  assert.equal(
+    await fs.readFile(path.join(repoDir, 'apps', 'api', '.env.local'), 'utf8'),
+    'API_KEY=nested_secret\n'
+  );
+  const p8Stat = await fs.stat(p8Path);
+  assert.equal(p8Stat.mode & 0o777, 0o600);
+
+  // scanProjects recognizes folder as shelved
+  const scan = await scanProjects({ roots: [path.dirname(repoDir)], includeCloud: false });
+  const proj = scan.projects.find((p) => p.name === 'keep-local-secrets');
+  assert.equal(proj?.state, 'shelved');
+
+  // Remote dehydrated branch MUST NOT contain any of the secrets
+  const treeList = await git(bareDir, ['ls-tree', '-r', '--name-only', shelveRes.wipRef!]);
+  const files = treeList.split('\n');
+  assert.equal(files.includes('.env'), false);
+  assert.equal(files.includes('apps/api/.env.local'), false);
+  assert.equal(files.includes('AuthKey.p8'), false);
+
+  // Wake restores source + WIP AND keeps local secrets intact with 0600 mode
+  const wakeRes = await executeWake(repoDir);
+  assert.equal(wakeRes.restoredWip, true);
+  assert.ok(wakeRes.restoredLocalSecrets && wakeRes.restoredLocalSecrets.length === 3);
+  assert.equal(await fs.readFile(path.join(repoDir, 'index.ts'), 'utf8'), 'export const keepLocal = true;\n');
+  assert.equal(await fs.readFile(path.join(repoDir, '.env'), 'utf8'), 'ROOT_SECRET=keep_me_local\n');
+  assert.equal(
+    await fs.readFile(path.join(repoDir, 'apps', 'api', '.env.local'), 'utf8'),
+    'API_KEY=nested_secret\n'
+  );
+  const wokeP8Stat = await fs.stat(p8Path);
+  assert.equal(wokeP8Stat.mode & 0o777, 0o600);
 });

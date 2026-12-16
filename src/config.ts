@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import type { RegistryData, RegistryEntry, ReposhelfConfig, StubManifest } from './types.js';
+import type { RegistryData, RegistryEntry, ReposhelfConfig, SecretStrategy, StubManifest } from './types.js';
 
 export const STUB_FILE_NAME = '.reposhelf.json';
 export const STUB_README_NAME = 'README.REPOSHELF.md';
@@ -45,8 +45,13 @@ export function defaultConfig(): ReposhelfConfig {
     extraVaultPatterns: [],
     maxFileSizeMb: 95,
     defaultStub: true,
+    secretStrategy: 'vault',
     starred: [],
   };
+}
+
+function parseSecretStrategy(val: unknown): SecretStrategy | undefined {
+  return val === 'keep-local' || val === 'vault' ? val : undefined;
 }
 
 export async function loadConfig(): Promise<ReposhelfConfig> {
@@ -62,6 +67,7 @@ export async function loadConfig(): Promise<ReposhelfConfig> {
         ? parsed.maxFileSizeMb
         : 95,
       defaultStub: typeof parsed.defaultStub === 'boolean' ? parsed.defaultStub : true,
+      secretStrategy: parseSecretStrategy(parsed.secretStrategy) ?? 'vault',
       starred: Array.isArray(parsed.starred) ? parsed.starred.map(String) : [],
     };
   } catch {
@@ -78,6 +84,7 @@ export async function saveConfig(config: ReposhelfConfig): Promise<void> {
     extraVaultPatterns: Array.from(new Set(config.extraVaultPatterns)),
     maxFileSizeMb: config.maxFileSizeMb,
     defaultStub: config.defaultStub,
+    secretStrategy: parseSecretStrategy(config.secretStrategy) ?? 'vault',
     starred: Array.from(new Set(config.starred ?? [])),
   };
   await atomicWriteJson(getConfigPath(), clean);
@@ -168,10 +175,18 @@ export async function atomicWriteJson(filePath: string, data: unknown): Promise<
 export async function isStubDirectory(dirPath: string): Promise<boolean> {
   try {
     const entries = await fs.readdir(dirPath);
-    if (!entries.includes(STUB_FILE_NAME)) {
+    if (!entries.includes(STUB_FILE_NAME) || entries.includes('.git')) {
+      return false;
+    }
+    const manifest = await readStubManifest(dirPath);
+    if (!manifest) {
       return false;
     }
     const allowed = new Set([STUB_FILE_NAME, STUB_README_NAME, '.DS_Store']);
+    for (const rel of manifest.keptLocalSecrets ?? []) {
+      const top = rel.replace(/\\/g, '/').replace(/^\.\//, '').split('/')[0];
+      if (top) allowed.add(top);
+    }
     return entries.every((entry) => allowed.has(entry));
   } catch {
     return false;
@@ -204,7 +219,9 @@ export async function writeStubFiles(dirPath: string, manifest: StubManifest): P
     `- **Branch:** \`${manifest.branch}\``,
     `- **Base Commit:** \`${manifest.baseSha ?? 'none'}\``,
     manifest.wipRef ? `- **WIP Snapshot:** \`${manifest.wipRef}\`` : '- **WIP Snapshot:** none (clean tree)',
-    `- **Vaulted Secrets:** ${manifest.vaultedFiles.length > 0 ? manifest.vaultedFiles.map((f) => `\`${f}\``).join(', ') : 'none'}`,
+    manifest.keptLocalSecrets && manifest.keptLocalSecrets.length > 0
+      ? `- **Local Secrets Kept In This Folder (NEVER uploaded to GitHub):** ${manifest.keptLocalSecrets.map((f) => `\`${f}\``).join(', ')}`
+      : `- **Vaulted Secrets (local Mac Keychain only, NEVER uploaded to GitHub):** ${manifest.vaultedFiles.length > 0 ? manifest.vaultedFiles.map((f) => `\`${f}\``).join(', ') : 'none'}`,
     `- **Shelved At:** ${manifest.shelvedAt}`,
     '',
     '## Resume Work',

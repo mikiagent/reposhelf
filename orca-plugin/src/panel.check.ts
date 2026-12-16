@@ -81,6 +81,7 @@ const populatedSnapshot: SnapshotResponse = {
   ],
   activeJobs: [],
   autoHideShelved: true,
+  keepSecretsInFolder: true,
   uiUrl: 'http://127.0.0.1:4747',
 };
 
@@ -105,6 +106,7 @@ const emptySnapshot: SnapshotResponse = {
   cloudProjects: [],
   activeJobs: [],
   autoHideShelved: true,
+  keepSecretsInFolder: true,
   uiUrl: 'http://127.0.0.1:4747',
 };
 

@@ -2,6 +2,8 @@ export type RepoState = 'active' | 'dehydrated' | 'shelved' | 'cloud';
 
 export type LargeFileStrategy = 'block' | 'release' | 'exclude';
 
+export type SecretStrategy = 'keep-local' | 'vault';
+
 export interface ReleaseAssetRecord {
   relPath: string;
   assetName: string;
@@ -24,6 +26,7 @@ export interface StubManifest {
   isWorktree?: boolean;
   mainWorktreePath?: string | null;
   vaultedFiles: string[];
+  keptLocalSecrets?: string[];
   releaseAssets?: ReleaseAssetRecord[];
   excludedLargeFiles?: string[];
   shelvedAt: string;
@@ -169,6 +172,7 @@ export interface ShelvePlan {
   gitAction: ShelveGitAction;
   targetDehydratedRef: string | null;
   largeFileStrategy?: LargeFileStrategy;
+  secretStrategy?: SecretStrategy;
   localSizeBytes: number;
   reclaimableArtifacts: ArtifactEntry[];
   vaultCandidates: IgnoredFileEntry[];
@@ -196,6 +200,7 @@ export interface ShelveOptions {
   wipOnly?: boolean;
   pushBranch?: boolean;
   largeFileStrategy?: LargeFileStrategy;
+  secretStrategy?: SecretStrategy;
   note?: string;
   maxFileSizeMb?: number;
   roots?: string[];
@@ -235,6 +240,7 @@ export interface ShelveResult {
   wipRef: string | null;
   wipSha: string | null;
   vaultSummary: VaultSummary | null;
+  keptLocalSecrets?: string[];
   releaseAssets?: ReleaseAssetRecord[];
   excludedLargeFiles?: string[];
   freedBytes: number;
@@ -258,6 +264,7 @@ export interface WakeResult {
   restoredWip: boolean;
   cleanedRemoteWip: boolean;
   restoredVaultFiles: string[];
+  restoredLocalSecrets?: string[];
   restoredReleaseAssets: string[];
   installedDeps: string | null;
   sizeBytes: number;
@@ -269,6 +276,7 @@ export interface ReposhelfConfig {
   extraVaultPatterns: string[];
   maxFileSizeMb: number;
   defaultStub: boolean;
+  secretStrategy?: SecretStrategy;
   starred: string[];
 }
 
@@ -318,6 +326,7 @@ export interface RegistryEntry {
   wipSha: string | null;
   releaseAssets?: ReleaseAssetRecord[];
   excludedLargeFiles?: string[];
+  keptLocalSecrets?: string[];
   updatedAt: string;
   previousSizeBytes?: number;
 }

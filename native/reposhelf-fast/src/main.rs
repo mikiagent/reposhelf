@@ -155,16 +155,17 @@ fn is_stub_dir(dir: &Path) -> bool {
         return false;
     };
     let mut has_stub = false;
+    let mut has_git = false;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let s = name.to_string_lossy();
         if s == ".reposhelf.json" {
             has_stub = true;
-        } else if s != "README.REPOSHELF.md" && s != ".DS_Store" {
-            return false;
+        } else if s == ".git" {
+            has_git = true;
         }
     }
-    has_stub
+    has_stub && !has_git
 }
 
 #[derive(Clone)]

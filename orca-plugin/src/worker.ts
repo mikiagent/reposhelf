@@ -36,6 +36,7 @@ type OrcaWorkspace = {
 };
 
 let autoHideShelved = true;
+let keepSecretsInFolder = true;
 const activeJobs = new Map<string, ProgressEvent>();
 
 function formatBytes(bytes: number): string {
@@ -251,6 +252,7 @@ async function buildSnapshot(orca: OrcaWorkerApi): Promise<SnapshotResponse> {
     cloudProjects,
     activeJobs: Array.from(activeJobs.values()),
     autoHideShelved,
+    keepSecretsInFolder,
     uiUrl: 'http://127.0.0.1:4747',
   };
 }
@@ -401,6 +403,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { autoHideShelved };
   });
 
+  orca.panels.handle('reposhelf.setKeepSecrets', async (input) => {
+    const payload = (input ?? {}) as { enabled?: boolean };
+    keepSecretsInFolder = payload.enabled !== false;
+    return { keepSecretsInFolder };
+  });
+
   orca.panels.handle('reposhelf.star', async (input): Promise<ActionResult> => {
     const payload = (input ?? {}) as { target?: string; starred?: boolean };
     if (!payload.target) {
@@ -467,6 +475,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           createRepo: true,
           force: payload.force,
           note: payload.note,
+          secretStrategy: keepSecretsInFolder ? 'keep-local' : 'vault',
           onProgress: (step, detail) => {
             emit({
               target: target.split('/').pop() || target,
@@ -575,7 +584,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const payload = (input ?? {}) as { scope?: BatchOffloadScope };
     const scope = payload.scope === 'all' ? 'all' : 'unstarred';
     const engine = await loadEngine();
-    const plan = await engine.planBatchShelve({ scope, createRepo: true });
+    const plan = await engine.planBatchShelve({
+      scope,
+      createRepo: true,
+      secretStrategy: keepSecretsInFolder ? 'keep-local' : 'vault',
+    });
     return {
       scope: payload.scope === 'all' ? 'all' : 'non-starred',
       totalBytesToFree: plan.totalFreeableBytes,
@@ -609,6 +622,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           scope,
           targets: payload.targets,
           createRepo: true,
+          secretStrategy: keepSecretsInFolder ? 'keep-local' : 'vault',
           onEvent: (ev) => {
             if (ev.type === 'start') {
               emit({

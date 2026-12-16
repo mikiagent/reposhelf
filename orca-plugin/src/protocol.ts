@@ -58,6 +58,7 @@ export interface SnapshotResponse {
   cloudProjects: RepoShelfProjectRow[];
   activeJobs: ProgressEvent[];
   autoHideShelved: boolean;
+  keepSecretsInFolder: boolean;
   uiUrl: string;
 }
 

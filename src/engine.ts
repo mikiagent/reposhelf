@@ -77,6 +77,7 @@ import type {
   ReleaseAssetRecord,
   RepoState,
   ScanSummary,
+  SecretStrategy,
   ShelveBlockerKind,
   ShelveGitAction,
   ShelveOptions,
@@ -910,6 +911,10 @@ export async function planShelve(
     gitAction,
     targetDehydratedRef,
     largeFileStrategy,
+    secretStrategy:
+      (options.noStub ? false : config.defaultStub)
+        ? (options.secretStrategy ?? config.secretStrategy ?? 'vault')
+        : 'vault',
     localSizeBytes,
     reclaimableArtifacts,
     vaultCandidates,
@@ -921,6 +926,39 @@ export async function planShelve(
     canProceed: blockers.length === 0,
     willCreateStub: options.noStub ? false : config.defaultStub,
   };
+}
+
+async function cleanDirectoryExcept(rootDir: string, preserveRelPaths: Set<string>): Promise<void> {
+  const normalizedPreserve = new Set<string>();
+  const ancestorDirs = new Set<string>();
+  for (const rel of preserveRelPaths) {
+    const clean = rel.replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!clean) continue;
+    normalizedPreserve.add(clean);
+    const parts = clean.split('/');
+    for (let i = 1; i < parts.length; i += 1) {
+      ancestorDirs.add(parts.slice(0, i).join('/'));
+    }
+  }
+
+  async function walk(relDir: string): Promise<void> {
+    const absDir = relDir ? path.join(rootDir, relDir) : rootDir;
+    const entries = await fs.readdir(absDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const relPosix = relDir ? `${relDir}/${entry.name}` : entry.name;
+      const absPath = path.join(absDir, entry.name);
+      if (normalizedPreserve.has(relPosix)) {
+        continue;
+      }
+      if (entry.isDirectory() && ancestorDirs.has(relPosix)) {
+        await walk(relPosix);
+        continue;
+      }
+      await fs.rm(absPath, { recursive: true, force: true });
+    }
+  }
+
+  await walk('');
 }
 
 export async function executeShelve(
@@ -973,13 +1011,25 @@ export async function executeShelve(
     throw new Error('Remote URL is missing after planning.');
   }
 
-  // 1. Pack and verify encrypted vault BEFORE touching remote or local files
+  // 1. Pack encrypted vault OR keep secrets in-place BEFORE touching remote or local files
+  // Under both modes, secrets are NEVER pushed to GitHub (always in excludePaths).
   let vaultSummary: VaultSummary | null = null;
+  let keptLocalSecrets: string[] = [];
   const vaultRelPaths = plan.vaultCandidates.map((f) => f.relPath);
+  const effectiveSecretStrategy: SecretStrategy = plan.willCreateStub
+    ? (options.secretStrategy ?? plan.secretStrategy ?? 'vault')
+    : 'vault';
+
   if (vaultRelPaths.length > 0) {
-    const msg = `Encrypting ${vaultRelPaths.length} secret(s) into local vault…`;
-    options.onProgress?.(msg, { message: msg, percent: 15, phase: 'vault' });
-    vaultSummary = await packAndVerifyVault(repoKey, plan.targetPath, vaultRelPaths);
+    if (effectiveSecretStrategy === 'keep-local') {
+      const msg = `Keeping ${vaultRelPaths.length} secret(s) untouched in local folder (never uploaded to GitHub)…`;
+      options.onProgress?.(msg, { message: msg, percent: 15, phase: 'vault' });
+      keptLocalSecrets = [...vaultRelPaths];
+    } else {
+      const msg = `Encrypting ${vaultRelPaths.length} secret(s) into local vault…`;
+      options.onProgress?.(msg, { message: msg, percent: 15, phase: 'vault' });
+      vaultSummary = await packAndVerifyVault(repoKey, plan.targetPath, vaultRelPaths);
+    }
   }
 
   const strategy: LargeFileStrategy = plan.largeFileStrategy ?? options.largeFileStrategy ?? 'block';
@@ -1107,9 +1157,13 @@ export async function executeShelve(
   options.onProgress?.(freeMsg, { message: freeMsg, percent: 90, phase: 'cleanup' });
   let stubPath: string | null = null;
   if (plan.willCreateStub) {
-    const entries = await fs.readdir(plan.targetPath);
-    for (const entry of entries) {
-      await fs.rm(path.join(plan.targetPath, entry), { recursive: true, force: true });
+    if (keptLocalSecrets.length > 0) {
+      await cleanDirectoryExcept(plan.targetPath, new Set(keptLocalSecrets));
+    } else {
+      const entries = await fs.readdir(plan.targetPath);
+      for (const entry of entries) {
+        await fs.rm(path.join(plan.targetPath, entry), { recursive: true, force: true });
+      }
     }
     const manifest: StubManifest = {
       version: 1,
@@ -1125,6 +1179,7 @@ export async function executeShelve(
       isWorktree: plan.isWorktree,
       mainWorktreePath: plan.mainWorktreePath,
       vaultedFiles: vaultSummary ? vaultSummary.files.map((f) => f.relPath) : [],
+      keptLocalSecrets: keptLocalSecrets.length > 0 ? keptLocalSecrets : undefined,
       releaseAssets: releaseAssets.length > 0 ? releaseAssets : undefined,
       excludedLargeFiles,
       shelvedAt: new Date().toISOString(),
@@ -1158,6 +1213,7 @@ export async function executeShelve(
     wipSha,
     releaseAssets: releaseAssets.length > 0 ? releaseAssets : undefined,
     excludedLargeFiles,
+    keptLocalSecrets: keptLocalSecrets.length > 0 ? keptLocalSecrets : undefined,
     updatedAt: new Date().toISOString(),
     previousSizeBytes: plan.localSizeBytes,
   });
@@ -1168,6 +1224,7 @@ export async function executeShelve(
     wipRef,
     wipSha,
     vaultSummary,
+    keptLocalSecrets: keptLocalSecrets.length > 0 ? keptLocalSecrets : undefined,
     releaseAssets: releaseAssets.length > 0 ? releaseAssets : undefined,
     excludedLargeFiles,
     freedBytes: plan.localSizeBytes,
@@ -1316,6 +1373,7 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
   let baseSha: string | null = null;
   let wipRef: string | null = null;
   let releaseAssets: ReleaseAssetRecord[] = [];
+  let keptLocalSecrets: string[] = [];
 
   // 1. Check if target is a local stub directory
   const maybeLocal = path.resolve(target);
@@ -1342,6 +1400,7 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
     baseSha = stub.baseSha;
     wipRef = stub.dehydratedRef ?? stub.wipRef;
     releaseAssets = stub.releaseAssets ?? [];
+    keptLocalSecrets = stub.keptLocalSecrets ?? [];
   } else {
     // 2. Search registry by name, repoKey, or githubRepo
     const lowerTarget = target.toLowerCase();
@@ -1470,6 +1529,28 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
         restoredReleaseAssets = await downloadSpilloverAssets(githubRepo, stagingDir, releaseAssets);
       }
 
+      const restoredLocalSecrets: string[] = [];
+      if (replacingStub && keptLocalSecrets.length > 0) {
+        report(`Preserving ${keptLocalSecrets.length} local secret file(s) from folder...`, 92, 'vault');
+        for (const rel of keptLocalSecrets) {
+          const srcPath = path.join(destPath, rel);
+          const dstPath = path.join(stagingDir, rel);
+          try {
+            const st = await fs.stat(srcPath);
+            await fs.mkdir(path.dirname(dstPath), { recursive: true });
+            try {
+              await fs.rename(srcPath, dstPath);
+            } catch {
+              await fs.copyFile(srcPath, dstPath);
+              await fs.chmod(dstPath, st.mode);
+            }
+            restoredLocalSecrets.push(rel);
+          } catch {
+            // Secret file was manually removed while shelved
+          }
+        }
+      }
+
       report(`Moving repository into ${destPath}...`, 94, 'finalize');
       if (replacingStub) {
         await fs.rm(path.join(destPath, STUB_FILE_NAME), { force: true });
@@ -1520,6 +1601,7 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
         restoredWip,
         cleanedRemoteWip,
         restoredVaultFiles,
+        restoredLocalSecrets: restoredLocalSecrets.length > 0 ? restoredLocalSecrets : undefined,
         restoredReleaseAssets,
         installedDeps,
         sizeBytes,
@@ -1547,6 +1629,7 @@ export async function planBatchShelve(options: {
   createRepo?: boolean;
   force?: boolean;
   largeFileStrategy?: LargeFileStrategy;
+  secretStrategy?: SecretStrategy;
   includeNonGit?: boolean;
 }): Promise<BatchShelvePlan> {
   const scan = await scanProjects({
@@ -1568,6 +1651,7 @@ export async function planBatchShelve(options: {
       createRepo: options.createRepo,
       force: options.force,
       largeFileStrategy: options.largeFileStrategy,
+      secretStrategy: options.secretStrategy,
       roots: options.roots,
       preScanned: {
         sizeBytes: p.sizeBytes,
@@ -1619,6 +1703,7 @@ export async function executeBatchShelve(options: {
   createRepo?: boolean;
   force?: boolean;
   largeFileStrategy?: LargeFileStrategy;
+  secretStrategy?: SecretStrategy;
   note?: string;
   includeNonGit?: boolean;
   onEvent?: (ev: BatchProgressEvent) => void;
@@ -1682,6 +1767,7 @@ export async function executeBatchShelve(options: {
         createRepo: options.createRepo,
         force: options.force,
         largeFileStrategy: options.largeFileStrategy,
+        secretStrategy: options.secretStrategy,
         note: options.note,
         roots: options.roots,
         onProgress: (msg) => {

@@ -12,10 +12,14 @@ import {
   planShelve,
   scanProjects,
 } from '../engine.js';
-import type { BatchOffloadScope, LargeFileStrategy } from '../types.js';
+import type { BatchOffloadScope, LargeFileStrategy, SecretStrategy } from '../types.js';
 
 function parseLargeFileStrategy(val: unknown): LargeFileStrategy {
   return val === 'release' || val === 'exclude' ? val : 'block';
+}
+
+function parseSecretStrategy(val: unknown): SecretStrategy | undefined {
+  return val === 'keep-local' || val === 'vault' ? val : undefined;
 }
 import { browseGitHubPath } from '../github.js';
 import { listVaults } from '../vault.js';
@@ -189,6 +193,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
             createRepo: Boolean(body.createRepo),
             force: Boolean(body.force),
             largeFileStrategy: parseLargeFileStrategy(body.largeFileStrategy),
+            secretStrategy: parseSecretStrategy(body.secretStrategy),
             roots: activeRoots,
           });
           sendJson(res, 200, result);
@@ -210,6 +215,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
                 createRepo: Boolean(body.createRepo),
                 force: Boolean(body.force),
                 largeFileStrategy: parseLargeFileStrategy(body.largeFileStrategy),
+                secretStrategy: parseSecretStrategy(body.secretStrategy),
                 note,
                 roots: activeRoots,
                 onEvent: (ev) => job.emit(ev),
@@ -235,6 +241,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
             createRepo: Boolean(body.createRepo),
             force: Boolean(body.force),
             largeFileStrategy: parseLargeFileStrategy(body.largeFileStrategy),
+            secretStrategy: parseSecretStrategy(body.secretStrategy),
             note,
             roots: activeRoots,
           });
@@ -279,6 +286,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
             noStub: Boolean(body.noStub),
             force: Boolean(body.force),
             largeFileStrategy: parseLargeFileStrategy(body.largeFileStrategy),
+            secretStrategy: parseSecretStrategy(body.secretStrategy),
             roots: activeRoots,
           });
           sendJson(res, 200, plan);
@@ -302,6 +310,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
                 createRepo: Boolean(body.createRepo),
                 noStub: Boolean(body.noStub),
                 largeFileStrategy: parseLargeFileStrategy(body.largeFileStrategy),
+                secretStrategy: parseSecretStrategy(body.secretStrategy),
                 note: typeof body.note === 'string' && body.note.trim() ? body.note.trim() : undefined,
                 roots: activeRoots,
                 onProgress: (msg, detail) =>
@@ -344,6 +353,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
             createRepo: Boolean(body.createRepo),
             noStub: Boolean(body.noStub),
             largeFileStrategy: parseLargeFileStrategy(body.largeFileStrategy),
+            secretStrategy: parseSecretStrategy(body.secretStrategy),
             note: typeof body.note === 'string' && body.note.trim() ? body.note.trim() : undefined,
             roots: activeRoots,
           });
