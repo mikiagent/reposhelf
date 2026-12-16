@@ -949,7 +949,8 @@ export async function executeShelve(
   const remoteName = 'origin';
 
   if (plan.gitAction === 'create-and-push') {
-    options.onProgress?.('Creating private GitHub repository…');
+    const msg = 'Creating private GitHub repository…';
+    options.onProgress?.(msg, { message: msg, percent: 40, phase: 'create-repo' });
     if (!plan.isGitRepo) {
       await execFileAsync('git', ['init', '-b', 'main'], { cwd: plan.targetPath });
     }
@@ -975,7 +976,8 @@ export async function executeShelve(
   let vaultSummary: VaultSummary | null = null;
   const vaultRelPaths = plan.vaultCandidates.map((f) => f.relPath);
   if (vaultRelPaths.length > 0) {
-    options.onProgress?.(`Encrypting ${vaultRelPaths.length} secret(s) into local vault…`);
+    const msg = `Encrypting ${vaultRelPaths.length} secret(s) into local vault…`;
+    options.onProgress?.(msg, { message: msg, percent: 15, phase: 'vault' });
     vaultSummary = await packAndVerifyVault(repoKey, plan.targetPath, vaultRelPaths);
   }
 
@@ -996,7 +998,8 @@ export async function executeShelve(
     githubRepo &&
     plan.gitAction !== 'create-and-push'
   ) {
-    options.onProgress?.(`Uploading ${plan.oversizedFiles.length} large file(s) to GitHub Release…`);
+    const msg = `Uploading ${plan.oversizedFiles.length} large file(s) to GitHub Release…`;
+    options.onProgress?.(msg, { message: msg, percent: 25, phase: 'assets' });
     releaseAssets = await uploadSpilloverAssets(githubRepo, plan.targetPath, plan.oversizedFiles, {
       targetRef: plan.branch,
     });
@@ -1012,7 +1015,8 @@ export async function executeShelve(
     headSha: string | null
   ): Promise<{ wipRef: string; wipSha: string }> => {
     const refName = plan.targetDehydratedRef ?? buildDehydratedRefName(plan.branch, plan.targetPath);
-    options.onProgress?.(`Writing REPOSHELF_HANDOFF.md & pushing ${refName}…`);
+    const msg = `Writing REPOSHELF_HANDOFF.md & pushing ${refName}…`;
+    options.onProgress?.(msg, { message: msg, percent: 60, phase: 'push' });
     const handoff = await collectHandoffManifest({
       repoPath: plan.targetPath,
       projectName: plan.name,
@@ -1090,14 +1094,16 @@ export async function executeShelve(
     githubRepo &&
     !uploadedReleaseBeforePush
   ) {
-    options.onProgress?.(`Uploading ${plan.oversizedFiles.length} large file(s) to GitHub Release…`);
+    const msg = `Uploading ${plan.oversizedFiles.length} large file(s) to GitHub Release…`;
+    options.onProgress?.(msg, { message: msg, percent: 80, phase: 'assets' });
     releaseAssets = await uploadSpilloverAssets(githubRepo, plan.targetPath, plan.oversizedFiles, {
       targetRef: wipSha ?? plan.branch,
     });
   }
 
   // 3. Safely remove local contents and leave lightweight stub (or delete directory)
-  options.onProgress?.('Freeing local disk & writing stub…');
+  const freeMsg = 'Freeing local disk & writing stub…';
+  options.onProgress?.(freeMsg, { message: freeMsg, percent: 90, phase: 'cleanup' });
   let stubPath: string | null = null;
   if (plan.willCreateStub) {
     const entries = await fs.readdir(plan.targetPath);
@@ -1169,6 +1175,11 @@ export async function executeShelve(
 }
 
 export async function executeWake(target: string, options: WakeOptions = {}): Promise<WakeResult> {
+  const report = (message: string, percent: number, phase: string): void => {
+    options.onProgress?.(message, { message, percent, phase });
+  };
+
+  report(`Resolving "${target}" metadata and destination...`, 5, 'resolve');
   const roots = await resolveEffectiveRoots(options.roots);
   const registry = await loadRegistry();
 
@@ -1234,6 +1245,7 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
 
   // 3. Fallback to GitHub lookup via gh CLI
   if (!remoteUrl) {
+    report(`Looking up "${target}" on GitHub...`, 10, 'resolve');
     const ghRepo = await getGitHubRepo(target);
     if (!ghRepo) {
       throw new Error(`Could not resolve "${target}" as a local stub, registry entry, or GitHub repo.`);
@@ -1274,22 +1286,37 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
   );
 
   try {
-    await clonePartialWithFallback(remoteUrl, stagingDir, Boolean(options.fullClone));
+    report(
+      `Cloning ${githubRepo ?? name} (${options.fullClone ? 'full' : 'partial'} clone)...`,
+      15,
+      'clone'
+    );
+    await clonePartialWithFallback(
+      remoteUrl,
+      stagingDir,
+      Boolean(options.fullClone),
+      options.onProgress
+    );
 
     let restoredWip = false;
     if (wipRef) {
-      await restoreWipSnapshot(stagingDir, wipRef, branch, baseSha);
+      report(`Restoring dirty WIP snapshot (${wipRef})...`, 79, 'wip');
+      await restoreWipSnapshot(stagingDir, wipRef, branch, baseSha, options.onProgress);
       restoredWip = true;
     } else {
+      report(`Checking out branch ${branch}...`, 80, 'checkout');
       await checkoutBranch(stagingDir, branch, baseSha);
     }
 
+    report('Restoring encrypted .env / secret vault...', 86, 'vault');
     const restoredVaultFiles = await restoreVault(repoKey, stagingDir);
-    const restoredReleaseAssets =
-      releaseAssets.length > 0 && githubRepo
-        ? await downloadSpilloverAssets(githubRepo, stagingDir, releaseAssets)
-        : [];
+    let restoredReleaseAssets: string[] = [];
+    if (releaseAssets.length > 0 && githubRepo) {
+      report(`Downloading ${releaseAssets.length} large release asset(s)...`, 90, 'assets');
+      restoredReleaseAssets = await downloadSpilloverAssets(githubRepo, stagingDir, releaseAssets);
+    }
 
+    report(`Moving repository into ${destPath}...`, 94, 'finalize');
     if (replacingStub) {
       await fs.rm(path.join(destPath, STUB_FILE_NAME), { force: true });
       await fs.rm(path.join(destPath, STUB_README_NAME), { force: true });
@@ -1299,6 +1326,7 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
 
     let cleanedRemoteWip = false;
     if (restoredWip && wipRef && !options.keepWip) {
+      report('Cleaning remote dehydrated WIP ref...', 96, 'cleanup');
       cleanedRemoteWip = await deleteRemoteRef(destPath, 'origin', wipRef);
     }
 
@@ -1306,6 +1334,7 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
     if (options.install) {
       const installCmd = await detectInstallCommand(destPath);
       if (installCmd) {
+        report(`Installing dependencies (${installCmd.label})...`, 98, 'install');
         await execFileAsync(installCmd.cmd, installCmd.args, { cwd: destPath });
         installedDeps = installCmd.label;
       }
@@ -1326,6 +1355,8 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
       wipSha: null,
       updatedAt: new Date().toISOString(),
     });
+
+    report(`Ready at ${destPath}`, 100, 'done');
 
     return {
       name,

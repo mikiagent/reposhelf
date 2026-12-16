@@ -294,17 +294,26 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       operation: 'dehydrate',
       target: payload.target,
       message: `Stripping build artifacts in ${payload.target}...`,
+      percent: 15,
     });
     try {
       const engine = await loadEngine();
       const res = await engine.executeDehydrate(payload.target);
       postProgress(orca, {
         operation: 'dehydrate',
-        target: payload.target,
-        message: `Reclaimed ${formatBytes(res.reclaimedBytes)} from ${res.name}`,
-        done: true,
+        target: res.name,
+        message: 'Refreshing Orca & RepoShelf state...',
+        percent: 96,
+        done: false,
       });
       const snapshot = await buildSnapshot(orca);
+      postProgress(orca, {
+        operation: 'dehydrate',
+        target: res.name,
+        message: `Reclaimed ${formatBytes(res.reclaimedBytes)} from ${res.name}`,
+        percent: 100,
+        done: true,
+      });
       return {
         ok: true,
         message: `Dehydrated ${res.name} (freed ${formatBytes(res.reclaimedBytes)})`,
@@ -325,6 +334,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       operation: 'shelve',
       target: payload.target,
       message: `Offloading ${payload.target} to GitHub...`,
+      percent: 8,
     });
 
     try {
@@ -333,8 +343,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         createRepo: true,
         force: payload.force,
         note: payload.note,
-        onProgress: (step) => {
-          postProgress(orca, { operation: 'shelve', target: payload.target!, message: step });
+        onProgress: (step, detail) => {
+          postProgress(orca, {
+            operation: 'shelve',
+            target: payload.target!,
+            message: step,
+            percent: detail?.percent,
+            phase: detail?.phase,
+          });
         },
       });
 
@@ -346,11 +362,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       postProgress(orca, {
         operation: 'shelve',
         target: res.plan.name,
-        message: `Shelved ${res.plan.name} (freed ${formatBytes(res.freedBytes)})`,
-        done: true,
+        message: 'Refreshing Orca & RepoShelf state...',
+        percent: 96,
+        done: false,
       });
 
       const snapshot = await buildSnapshot(orca);
+      postProgress(orca, {
+        operation: 'shelve',
+        target: res.plan.name,
+        message: `Shelved ${res.plan.name} (freed ${formatBytes(res.freedBytes)})`,
+        percent: 100,
+        done: true,
+      });
       return {
         ok: true,
         message: `Shelved ${res.plan.name} (${formatBytes(res.freedBytes)} freed)`,
@@ -371,14 +395,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       operation: 'wake',
       target: payload.target,
       message: `Restoring ${payload.target} from GitHub...`,
+      percent: 5,
     });
 
     try {
       const engine = await loadEngine();
       const res = await engine.executeWake(payload.target, {
         dir: payload.dir,
-        onProgress: (step) => {
-          postProgress(orca, { operation: 'wake', target: payload.target!, message: step });
+        onProgress: (step, detail) => {
+          postProgress(orca, {
+            operation: 'wake',
+            target: payload.target!,
+            message: step,
+            percent: detail?.percent,
+            phase: detail?.phase,
+          });
         },
       });
 
@@ -392,11 +423,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       postProgress(orca, {
         operation: 'wake',
         target: res.name,
-        message: `Restored ${res.name} to ${res.destPath}`,
-        done: true,
+        message: 'Refreshing Orca & RepoShelf state...',
+        percent: 96,
+        done: false,
       });
 
       const snapshot = await buildSnapshot(orca);
+      postProgress(orca, {
+        operation: 'wake',
+        target: res.name,
+        message: `Restored ${res.name} to ${res.destPath}`,
+        percent: 100,
+        done: true,
+      });
       return {
         ok: true,
         message: `Woke ${res.name} (${res.branch})`,
@@ -522,12 +561,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       postProgress(orca, {
         operation: 'batch',
         target: scope,
+        message: 'Refreshing Orca & RepoShelf state...',
+        percent: 96,
+        done: false,
+      });
+
+      const snapshot = await buildSnapshot(orca);
+      postProgress(orca, {
+        operation: 'batch',
+        target: scope,
         message: `Batch complete: ${res.succeeded.length} shelved, ${formatBytes(res.totalFreedBytes)} freed`,
         percent: 100,
         done: true,
       });
-
-      const snapshot = await buildSnapshot(orca);
       return {
         ok: true,
         message: `Shelved ${res.succeeded.length} project(s), freed ${formatBytes(res.totalFreedBytes)}`,

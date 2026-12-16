@@ -181,6 +181,12 @@ export interface ShelvePlan {
   willCreateStub: boolean;
 }
 
+export interface ProgressDetail {
+  message: string;
+  percent?: number;
+  phase?: string;
+}
+
 export interface ShelveOptions {
   dryRun?: boolean;
   force?: boolean;
@@ -193,7 +199,7 @@ export interface ShelveOptions {
   note?: string;
   maxFileSizeMb?: number;
   roots?: string[];
-  onProgress?: (step: string) => void;
+  onProgress?: (step: string, detail?: ProgressDetail) => void;
 }
 
 export interface HandoffManifest {
@@ -241,7 +247,7 @@ export interface WakeOptions {
   fullClone?: boolean;
   keepWip?: boolean;
   roots?: string[];
-  onProgress?: (step: string) => void;
+  onProgress?: (step: string, detail?: ProgressDetail) => void;
 }
 
 export interface WakeResult {

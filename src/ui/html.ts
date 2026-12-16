@@ -511,6 +511,36 @@ export function renderDashboardHtml(sessionToken: string): string {
     }
     .batch-status-ready { color: var(--green); font-weight: 600; }
     .batch-status-blocked { color: var(--yellow); font-weight: 600; }
+    button:active:not(:disabled) { transform: scale(0.98); }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @keyframes stripeMove { from { background-position: 0 0; } to { background-position: 28px 0; } }
+    .btn-spinner {
+      display: inline-block;
+      width: 12px;
+      height: 12px;
+      border: 2px solid currentColor;
+      border-right-color: transparent;
+      border-radius: 50%;
+      animation: spin 0.7s linear infinite;
+      vertical-align: -2px;
+      margin-right: 6px;
+    }
+    .top-loading-bar {
+      height: 3px;
+      width: 100%;
+      border-radius: 999px;
+      margin-bottom: 12px;
+      background: repeating-linear-gradient(
+        90deg,
+        var(--accent) 0 35%,
+        var(--green) 35% 70%,
+        var(--accent) 70% 100%
+      );
+      background-size: 200% 100%;
+      animation: stripeMove 1.1s linear infinite;
+      display: none;
+    }
+    .top-loading-bar.show { display: block; }
     .progress-track {
       width: 100%;
       height: 10px;
@@ -525,6 +555,17 @@ export function renderDashboardHtml(sessionToken: string): string {
       width: 0%;
       background: linear-gradient(90deg, var(--accent), var(--green));
       transition: width 0.25s ease;
+    }
+    .progress-fill.running {
+      background-image:
+        repeating-linear-gradient(
+          -45deg,
+          rgba(255, 255, 255, 0.16) 0 8px,
+          transparent 8px 16px
+        ),
+        linear-gradient(90deg, var(--accent), var(--green));
+      background-size: 28px 28px, 100% 100%;
+      animation: stripeMove 0.8s linear infinite;
     }
     .live-active {
       font-size: 13px;
@@ -585,6 +626,8 @@ export function renderDashboardHtml(sessionToken: string): string {
         <button id="refreshBtn">Refresh GitHub</button>
       </div>
     </header>
+
+    <div class="top-loading-bar" id="topLoadingBar"></div>
 
     <div class="banner" id="banner">
       <span id="bannerText"></span>
@@ -730,9 +773,39 @@ export function renderDashboardHtml(sessionToken: string): string {
     }
 
     async function loadProjects(refresh = false) {
-      const res = await fetch('/api/projects?sort=' + encodeURIComponent(state.sort) + (refresh ? '&refresh=1' : ''));
-      state.data = await res.json();
-      render();
+      const topBar = document.getElementById('topLoadingBar');
+      const refreshBtn = document.getElementById('refreshBtn');
+      const origRefresh = refreshBtn ? refreshBtn.textContent : 'Refresh GitHub';
+      if (topBar) topBar.classList.add('show');
+      if (refresh && refreshBtn) {
+        refreshBtn.disabled = true;
+        refreshBtn.innerHTML = '<span class="btn-spinner"></span>Refreshing…';
+      }
+      try {
+        const res = await fetch('/api/projects?sort=' + encodeURIComponent(state.sort) + (refresh ? '&refresh=1' : ''));
+        state.data = await res.json();
+        sortProjectsInMemory();
+        render();
+      } finally {
+        if (topBar) topBar.classList.remove('show');
+        if (refreshBtn) {
+          refreshBtn.disabled = false;
+          refreshBtn.textContent = origRefresh;
+        }
+      }
+    }
+
+    function sortProjectsInMemory() {
+      if (!state.data || !Array.isArray(state.data.projects)) return;
+      state.data.projects.sort((a, b) => {
+        if (state.sort === 'name') {
+          return (a.name || '').localeCompare(b.name || '');
+        }
+        if (state.sort === 'recent') {
+          return String(b.lastModifiedAt || '').localeCompare(String(a.lastModifiedAt || ''));
+        }
+        return (b.sizeBytes || 0) - (a.sizeBytes || 0);
+      });
     }
 
     function openModal(title, bodyHtml, buttons) {
@@ -753,6 +826,10 @@ export function renderDashboardHtml(sessionToken: string): string {
     }
 
     function closeModal() {
+      if (typeof state.modalCleanup === 'function') {
+        try { state.modalCleanup(); } catch {}
+        state.modalCleanup = null;
+      }
       document.getElementById('modalBackdrop').classList.remove('open');
     }
 
@@ -1007,22 +1084,37 @@ export function renderDashboardHtml(sessionToken: string): string {
     }
 
     async function handleToggleStar(key, nextState) {
+      const touched = [];
+      if (state.data && Array.isArray(state.data.projects)) {
+        for (const p of state.data.projects) {
+          if ((p.localPath || p.repoKey) === key) {
+            touched.push({ p, prev: p.starred });
+            p.starred = nextState;
+          }
+        }
+        render();
+      }
       try {
         await apiPost('/api/star', { key, starred: nextState });
-        await loadProjects();
       } catch (err) {
+        for (const t of touched) t.p.starred = t.prev;
+        render();
         showBanner('Star toggle failed: ' + err.message, 'error');
       }
     }
 
-    function openLiveJobModal(title, jobId, onDone) {
+    function openLiveJobModal(title, jobIdOrPromise, onDone, opts = { mode: 'shelve' }) {
+      const isWake = opts && opts.mode === 'wake';
       const body =
-        '<div style="display:flex;justify-content:space-between;font-size:13px;">' +
-          '<span id="liveCount">Starting…</span>' +
-          '<span id="liveFreed" style="color:var(--green);font-weight:600;">0 B freed</span>' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;font-size:13px;gap:8px;">' +
+          '<span id="liveCount">' + (isWake ? 'Starting wake…' : 'Starting…') + '</span>' +
+          '<span style="display:flex;gap:10px;align-items:center;">' +
+            '<span id="liveElapsed" style="color:var(--muted);font-variant-numeric:tabular-nums;">0:00</span>' +
+            '<span id="liveFreed" style="color:var(--green);font-weight:600;">' + (isWake ? 'Downloading…' : '0 B freed') + '</span>' +
+          '</span>' +
         '</div>' +
-        '<div class="progress-track"><div class="progress-fill" id="liveBar"></div></div>' +
-        '<div class="live-active" id="liveActive">Connecting to stream…</div>' +
+        '<div class="progress-track"><div class="progress-fill running" id="liveBar" style="width:4%"></div></div>' +
+        '<div class="live-active" id="liveActive"><span class="btn-spinner"></span>Initializing…</div>' +
         '<div class="live-log" id="liveLog"></div>';
 
       openModal(title, body, [
@@ -1031,8 +1123,32 @@ export function renderDashboardHtml(sessionToken: string): string {
 
       let total = 1;
       let freedSoFar = 0;
+      let restoredSoFar = 0;
       let doneCount = 0;
-      const es = new EventSource('/api/jobs/' + encodeURIComponent(jobId) + '/events');
+      let lastPct = 4;
+      let lastLogPhase = '';
+      let es = null;
+      const startedAt = Date.now();
+
+      function fmtElapsed(ms) {
+        const secs = Math.max(0, Math.floor(ms / 1000));
+        const m = Math.floor(secs / 60);
+        const s = secs % 60;
+        return m + ':' + (s < 10 ? '0' : '') + s;
+      }
+
+      const elapsedTimer = setInterval(() => {
+        const el = document.getElementById('liveElapsed');
+        if (el) el.textContent = fmtElapsed(Date.now() - startedAt);
+      }, 500);
+
+      state.modalCleanup = () => {
+        clearInterval(elapsedTimer);
+        if (es) {
+          try { es.close(); } catch {}
+          es = null;
+        }
+      };
 
       function appendLog(html) {
         const log = document.getElementById('liveLog');
@@ -1044,75 +1160,143 @@ export function renderDashboardHtml(sessionToken: string): string {
         log.scrollTop = log.scrollHeight;
       }
 
-      es.onmessage = (e) => {
-        const ev = JSON.parse(e.data);
-        const countEl = document.getElementById('liveCount');
-        const freedEl = document.getElementById('liveFreed');
+      function setBarPercent(pct) {
+        const clamped = Math.max(lastPct, Math.min(100, Math.round(pct)));
+        lastPct = clamped;
         const barEl = document.getElementById('liveBar');
-        const activeEl = document.getElementById('liveActive');
-        const closeBtn = document.getElementById('liveCloseBtn');
+        if (barEl) barEl.style.width = clamped + '%';
+        return clamped;
+      }
 
-        if (ev.type === 'start') {
-          total = Math.max(1, ev.total || 1);
-          if (countEl) countEl.textContent = '0 / ' + ev.total + ' processed';
-        } else if (ev.type === 'item-start') {
-          if (activeEl) {
-            activeEl.textContent = '● [' + ev.index + '/' + ev.total + '] ' + ev.name + (ev.branch ? ' (' + ev.branch + ')' : '') + ' — Preparing…';
-          }
-        } else if (ev.type === 'step') {
-          if (activeEl) {
-            activeEl.textContent = '● ' + ev.name + ' — ' + ev.message;
-          }
-        } else if (ev.type === 'item-done') {
-          doneCount += 1;
-          freedSoFar += ev.freedBytes || 0;
-          const pct = Math.min(100, Math.round((doneCount / total) * 100));
-          if (barEl) barEl.style.width = pct + '%';
-          if (countEl) countEl.textContent = doneCount + ' / ' + total + ' processed (' + pct + '%)';
-          if (freedEl) freedEl.textContent = fmtBytes(freedSoFar) + ' freed';
+      function attachStream(jobId) {
+        es = new EventSource('/api/jobs/' + encodeURIComponent(jobId) + '/events');
 
-          if (ev.status === 'ok') {
-            appendLog(
-              '<span style="color:var(--green)">✓ ' + esc(ev.name) + '</span>' +
-              '<span style="color:var(--muted)">' + fmtBytes(ev.freedBytes) + '</span>'
-            );
-          } else if (ev.status === 'skipped') {
-            appendLog(
-              '<span style="color:var(--yellow)">⏭ ' + esc(ev.name) + ' — ' + esc(ev.message || 'Skipped') + '</span>' +
-              '<span style="color:var(--muted)">skipped</span>'
-            );
-          } else {
-            appendLog(
-              '<span style="color:var(--red)">✖ ' + esc(ev.name) + ' — ' + esc(ev.message || 'Failed') + '</span>' +
-              '<span style="color:var(--red)">error</span>'
-            );
+        es.onmessage = async (e) => {
+          const ev = JSON.parse(e.data);
+          const countEl = document.getElementById('liveCount');
+          const freedEl = document.getElementById('liveFreed');
+          const barEl = document.getElementById('liveBar');
+          const activeEl = document.getElementById('liveActive');
+          const closeBtn = document.getElementById('liveCloseBtn');
+
+          if (ev.type === 'start') {
+            total = Math.max(1, ev.total || 1);
+            if (countEl) {
+              countEl.textContent = isWake ? 'Connecting to GitHub…' : ('0 / ' + ev.total + ' processed');
+            }
+          } else if (ev.type === 'item-start') {
+            if (activeEl) {
+              activeEl.innerHTML = '<span class="btn-spinner"></span>' + esc((isWake ? 'Waking ' : '[' + ev.index + '/' + ev.total + '] ') + ev.name + (ev.branch ? ' (' + ev.branch + ')' : '') + ' — Preparing…');
+            }
+          } else if (ev.type === 'step') {
+            const pct = typeof ev.percent === 'number' ? setBarPercent(ev.percent) : lastPct;
+            if (countEl && typeof ev.percent === 'number') {
+              countEl.textContent = (isWake ? 'Progress: ' : doneCount + ' / ' + total + ' · ') + pct + '%';
+            }
+            if (activeEl) {
+              activeEl.innerHTML = '<span class="btn-spinner"></span>' + esc((typeof ev.percent === 'number' ? pct + '% · ' : '') + ev.message);
+            }
+            const phaseKey = ev.phase || ev.message;
+            if (phaseKey && phaseKey !== lastLogPhase) {
+              lastLogPhase = phaseKey;
+              appendLog(
+                '<span>• ' + esc(ev.message) + '</span>' +
+                '<span style="color:var(--muted)">' + (typeof ev.percent === 'number' ? pct + '%' : '') + '</span>'
+              );
+            }
+          } else if (ev.type === 'item-done') {
+            doneCount += 1;
+            freedSoFar += ev.freedBytes || 0;
+            restoredSoFar += ev.sizeBytes || 0;
+            const pct = setBarPercent(Math.round((doneCount / total) * 100));
+            if (countEl) {
+              countEl.textContent = isWake
+                ? 'Restored (' + pct + '%)'
+                : (doneCount + ' / ' + total + ' processed (' + pct + '%)');
+            }
+            if (freedEl) {
+              freedEl.textContent = isWake ? (fmtBytes(restoredSoFar) + ' restored') : (fmtBytes(freedSoFar) + ' freed');
+            }
+
+            if (ev.status === 'ok') {
+              appendLog(
+                '<span style="color:var(--green)">✓ ' + esc(ev.name) + (ev.branch ? ' (' + esc(ev.branch) + ')' : '') + '</span>' +
+                '<span style="color:var(--muted)">' + fmtBytes(isWake ? (ev.sizeBytes || 0) : (ev.freedBytes || 0)) + '</span>'
+              );
+            } else if (ev.status === 'skipped') {
+              appendLog(
+                '<span style="color:var(--yellow)">⏭ ' + esc(ev.name) + ' — ' + esc(ev.message || 'Skipped') + '</span>' +
+                '<span style="color:var(--muted)">skipped</span>'
+              );
+            } else {
+              appendLog(
+                '<span style="color:var(--red)">✖ ' + esc(ev.name) + ' — ' + esc(ev.message || 'Failed') + '</span>' +
+                '<span style="color:var(--red)">error</span>'
+              );
+            }
+          } else if (ev.type === 'done' || ev.type === 'error') {
+            if (es) { es.close(); es = null; }
+            clearInterval(elapsedTimer);
+            if (barEl) {
+              barEl.classList.remove('running');
+              barEl.style.width = '100%';
+            }
+            if (activeEl) {
+              activeEl.style.color = ev.type === 'error' ? 'var(--red)' : 'var(--green)';
+              if (ev.type === 'error') {
+                activeEl.textContent = '✖ Finished with error: ' + (ev.error || 'Unknown error');
+              } else if (isWake && ev.result) {
+                activeEl.textContent = '✓ Woke ' + ev.result.name + ' at ' + ev.result.destPath;
+              } else {
+                activeEl.textContent = '✓ Completed! ' + fmtBytes(freedSoFar) + ' freed.';
+              }
+            }
+            if (onDone) {
+              if (closeBtn) closeBtn.textContent = 'Refreshing workspace…';
+              try { await onDone(ev); } catch {}
+            }
+            if (closeBtn) {
+              closeBtn.disabled = false;
+              closeBtn.textContent = 'Done';
+              closeBtn.className = 'primary';
+            }
           }
-        } else if (ev.type === 'done' || ev.type === 'error') {
-          es.close();
-          if (barEl) barEl.style.width = '100%';
-          if (activeEl) {
-            activeEl.style.color = ev.type === 'error' ? 'var(--red)' : 'var(--green)';
-            activeEl.textContent = ev.type === 'error'
-              ? '✖ Finished with error: ' + (ev.error || 'Unknown error')
-              : '✓ Completed! ' + fmtBytes(freedSoFar) + ' freed.';
-          }
+        };
+
+        es.onerror = () => {
+          if (es) { es.close(); es = null; }
+          clearInterval(elapsedTimer);
+          const barEl = document.getElementById('liveBar');
+          if (barEl) barEl.classList.remove('running');
+          const closeBtn = document.getElementById('liveCloseBtn');
           if (closeBtn) {
             closeBtn.disabled = false;
-            closeBtn.textContent = 'Done';
-            closeBtn.className = 'primary';
+            closeBtn.textContent = 'Close';
           }
-          if (onDone) onDone(ev);
-        }
-      };
+        };
+      }
 
-      es.onerror = () => {
-        es.close();
-        const closeBtn = document.getElementById('liveCloseBtn');
-        if (closeBtn) {
-          closeBtn.disabled = false;
-          closeBtn.textContent = 'Close';
-        }
-      };
+      Promise.resolve(jobIdOrPromise)
+        .then((val) => {
+          const id = typeof val === 'string' ? val : val?.jobId;
+          if (!id) throw new Error('Missing jobId');
+          attachStream(id);
+        })
+        .catch((err) => {
+          clearInterval(elapsedTimer);
+          const barEl = document.getElementById('liveBar');
+          if (barEl) barEl.classList.remove('running');
+          const activeEl = document.getElementById('liveActive');
+          if (activeEl) {
+            activeEl.style.color = 'var(--red)';
+            activeEl.textContent = '✖ Failed to start: ' + (err?.message || String(err));
+          }
+          const closeBtn = document.getElementById('liveCloseBtn');
+          if (closeBtn) {
+            closeBtn.disabled = false;
+            closeBtn.textContent = 'Close';
+          }
+        });
     }
 
     async function handleDehydrateAll(btn) {
@@ -1343,7 +1527,7 @@ export function renderDashboardHtml(sessionToken: string): string {
     async function handleDehydrate(p, btn) {
       const orig = btn.textContent;
       btn.disabled = true;
-      btn.textContent = 'Dehydrating…';
+      btn.innerHTML = '<span class="btn-spinner"></span>Dehydrating…';
       try {
         const res = await apiPost('/api/dehydrate', { target: p.localPath });
         showBanner('Dehydrated ' + p.name + ' (' + fmtBytes(res.reclaimedBytes) + ' freed)', 'ok');
@@ -1478,9 +1662,15 @@ export function renderDashboardHtml(sessionToken: string): string {
     }
 
     async function handleShelve(p) {
+      openModal(
+        'Shelve ' + p.name,
+        '<p style="color:var(--muted)"><span class="btn-spinner"></span>Inspecting repository &amp; checking GitHub…</p>',
+        [{ label: 'Cancel', onClick: closeModal }]
+      );
       try {
         await renderShelveModal(p, { createRepo: true, force: false, largeFileStrategy: 'block' });
       } catch (err) {
+        closeModal();
         showBanner('Shelve plan error: ' + err.message, 'error');
       }
     }
@@ -1488,21 +1678,37 @@ export function renderDashboardHtml(sessionToken: string): string {
     async function handleWake(p, btn) {
       const orig = btn.textContent;
       btn.disabled = true;
-      btn.textContent = 'Waking…';
-      try {
-        showBanner('Waking ' + p.name + '...', 'ok');
-        const target = p.localPath || p.githubRepo || p.name;
-        const res = await apiPost('/api/wake', { target });
-        showBanner('Woke ' + res.name + ' at ' + res.destPath, 'ok');
-        await loadProjects();
-      } catch (err) {
-        showBanner('Wake failed: ' + err.message, 'error');
+      btn.innerHTML = '<span class="btn-spinner"></span>Waking…';
+      const target = p.localPath || p.githubRepo || p.name;
+      const startPromise = apiPost('/api/wake/start', { target }).catch((err) => {
         btn.disabled = false;
         btn.textContent = orig;
-      }
+        showBanner('Wake failed: ' + err.message, 'error');
+        throw err;
+      });
+      openLiveJobModal(
+        'Waking ' + p.name,
+        startPromise,
+        async (ev) => {
+          if (ev.type === 'done' && ev.result) {
+            showBanner('Woke ' + ev.result.name + ' at ' + ev.result.destPath, 'ok');
+            await loadProjects();
+          } else if (ev.type === 'error') {
+            showBanner('Wake failed: ' + (ev.error || 'Unknown error'), 'error');
+            btn.disabled = false;
+            btn.textContent = orig;
+          }
+        },
+        { mode: 'wake' }
+      );
     }
 
     async function handlePeek(repo, subpath = '') {
+      openModal(
+        'Peek: ' + repo,
+        '<p style="color:var(--muted)"><span class="btn-spinner"></span>Loading files from GitHub…</p>',
+        [{ label: 'Close', onClick: closeModal }]
+      );
       try {
         const res = await fetch('/api/browse?repo=' + encodeURIComponent(repo) + '&path=' + encodeURIComponent(subpath));
         const data = await res.json();
@@ -1696,7 +1902,8 @@ export function renderDashboardHtml(sessionToken: string): string {
     });
     document.getElementById('sortSelect').addEventListener('change', (e) => {
       state.sort = e.target.value;
-      loadProjects();
+      sortProjectsInMemory();
+      render();
     });
     document.getElementById('refreshBtn').addEventListener('click', () => loadProjects(true));
     document.getElementById('addRootBtn').addEventListener('click', handleAddRoot);

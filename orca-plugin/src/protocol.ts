@@ -65,6 +65,7 @@ export interface ProgressEvent {
   target: string;
   message: string;
   percent?: number;
+  phase?: string;
   done?: boolean;
   error?: string;
 }

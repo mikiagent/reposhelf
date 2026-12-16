@@ -695,3 +695,76 @@ test('14. Rust accelerator active in scanProjects and SSE /api/shelve/batch/star
     await server.close();
   }
 });
+
+test('15. executeWake streams monotonic progress percentages and POST /api/wake/start emits SSE progress', async () => {
+  const wakeRoot = path.join(tempRoot, 'wake-sse-root');
+  await fs.mkdir(wakeRoot, { recursive: true });
+  const bareDir = path.join(tempRoot, 'wake-sse-repo.bare.git');
+  const repoDir = path.join(wakeRoot, 'wake-sse-repo');
+  await fs.mkdir(bareDir, { recursive: true });
+  await execFileAsync('git', ['init', '--bare', bareDir]);
+  await execFileAsync('git', ['clone', bareDir, repoDir]);
+  await git(repoDir, ['config', 'user.name', 'Test User']);
+  await git(repoDir, ['config', 'user.email', 'test@example.com']);
+  await git(repoDir, ['checkout', '-b', 'main']);
+  await fs.writeFile(path.join(repoDir, 'app.ts'), 'export const v = 1;\n');
+  await git(repoDir, ['add', '.']);
+  await git(repoDir, ['commit', '-m', 'init']);
+  await git(repoDir, ['push', '-u', 'origin', 'main']);
+
+  // Dirty edit before shelve
+  await fs.writeFile(path.join(repoDir, 'app.ts'), 'export const v = 42;\n');
+  await executeShelve(repoDir, { roots: [wakeRoot] });
+
+  const percents: number[] = [];
+  const wakeRes = await executeWake(repoDir, {
+    roots: [wakeRoot],
+    onProgress: (_msg, detail) => {
+      if (typeof detail?.percent === 'number') {
+        percents.push(detail.percent);
+      }
+    },
+  });
+  assert.equal(wakeRes.restoredWip, true);
+  assert.ok(percents.length >= 4, `expected >=4 progress events, got ${percents.length}`);
+  assert.equal(percents[percents.length - 1], 100);
+  for (let i = 1; i < percents.length; i++) {
+    assert.ok(percents[i] >= percents[i - 1], `percent regressed: ${percents[i - 1]} -> ${percents[i]}`);
+  }
+  assert.equal(await fs.readFile(path.join(repoDir, 'app.ts'), 'utf8'), 'export const v = 42;\n');
+
+  // Shelve again and wake via /api/wake/start SSE endpoint
+  await executeShelve(repoDir, { roots: [wakeRoot] });
+  const server = await startUiServer({ port: 0, roots: [wakeRoot], includeCloud: false });
+  try {
+    const startRes = await fetch(`${server.url}/api/wake/start`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Reposhelf-Token': server.sessionToken,
+      },
+      body: JSON.stringify({ target: repoDir }),
+    });
+    assert.equal(startRes.status, 200);
+    const { jobId } = (await startRes.json()) as { jobId: string };
+    assert.ok(jobId);
+
+    const sseRes = await fetch(`${server.url}/api/jobs/${jobId}/events`);
+    assert.equal(sseRes.status, 200);
+    const sseText = await sseRes.text();
+    const events = sseText
+      .split('\n\n')
+      .filter((chunk) => chunk.startsWith('data: '))
+      .map((chunk) => JSON.parse(chunk.slice('data: '.length)) as { type: string; percent?: number });
+
+    const types = events.map((e) => e.type);
+    assert.ok(types.includes('start'));
+    assert.ok(types.includes('step'));
+    assert.ok(types.includes('item-done'));
+    assert.ok(types.includes('done'));
+    assert.ok(events.some((e) => e.type === 'step' && typeof e.percent === 'number'));
+    assert.equal(await fs.readFile(path.join(repoDir, 'app.ts'), 'utf8'), 'export const v = 42;\n');
+  } finally {
+    await server.close();
+  }
+});

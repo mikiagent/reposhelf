@@ -79,9 +79,23 @@ async function refreshSnapshot(): Promise<void> {
   }
 }
 
-async function runAction(target: string, method: string, input: Record<string, unknown>): Promise<void> {
+async function runAction(
+  target: string,
+  method: string,
+  input: Record<string, unknown>,
+  opMeta?: { operation: ProgressEvent['operation']; label: string }
+): Promise<void> {
   set(busyTargetAtom, target);
   set(statusBannerAtom, null);
+  if (opMeta) {
+    set(progressAtom, {
+      operation: opMeta.operation,
+      target: opMeta.label,
+      message: 'Starting…',
+      percent: 4,
+      done: false,
+    });
+  }
   try {
     const res = (await plugin.request(method, input)) as ActionResult;
     if (res.snapshot) {
@@ -89,9 +103,49 @@ async function runAction(target: string, method: string, input: Record<string, u
     }
     set(statusBannerAtom, res.message);
   } catch (err) {
-    set(statusBannerAtom, err instanceof Error ? err.message : String(err));
+    const msg = err instanceof Error ? err.message : String(err);
+    set(statusBannerAtom, msg);
+    if (opMeta) {
+      set(progressAtom, {
+        operation: opMeta.operation,
+        target: opMeta.label,
+        message: msg,
+        error: msg,
+        done: true,
+      });
+    }
   } finally {
     set(busyTargetAtom, null);
+  }
+}
+
+async function toggleStarOptimistic(name: string, nextStarred: boolean): Promise<void> {
+  const prevSnap = read(snapshotAtom);
+  if (prevSnap) {
+    set(snapshotAtom, {
+      ...prevSnap,
+      orcaProjects: prevSnap.orcaProjects.map((op) =>
+        op.repoName === name || op.orcaName === name ? { ...op, starred: nextStarred } : op
+      ),
+      localProjects: prevSnap.localProjects.map((p) =>
+        p.name === name ? { ...p, starred: nextStarred } : p
+      ),
+      cloudProjects: prevSnap.cloudProjects.map((p) =>
+        p.name === name ? { ...p, starred: nextStarred } : p
+      ),
+    });
+  }
+  try {
+    const res = (await plugin.request('reposhelf.star', {
+      target: name,
+      starred: nextStarred,
+    })) as ActionResult;
+    if (res.snapshot) {
+      set(snapshotAtom, res.snapshot);
+    }
+  } catch (err) {
+    if (prevSnap) set(snapshotAtom, prevSnap);
+    set(statusBannerAtom, err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -167,10 +221,10 @@ export default function RepoShelfPanel() {
               </Badge>
             </Row>
             <Row gap="xs" align="center">
-              <Button size="sm" variant="secondary" onPress={() => shell.openExternal(snapshot.uiUrl)}>
+              <Button size="sm" variant="outline" onPress={() => shell.openExternal(snapshot.uiUrl)}>
                 Pie Chart UI
               </Button>
-              <Button size="sm" variant="secondary" disabled={loading} onPress={() => void refreshSnapshot()}>
+              <Button size="sm" variant="outline" disabled={loading} onPress={() => void refreshSnapshot()}>
                 {loading ? 'Scanning...' : 'Refresh'}
               </Button>
             </Row>
@@ -230,10 +284,13 @@ export default function RepoShelfPanel() {
       {progress && !progress.done ? (
         <Callout tone={progress.error ? 'danger' : 'accent'} title={`${progress.operation.toUpperCase()}: ${progress.target}`}>
           <Stack gap="xs">
-            <Text size="sm">{progress.message}</Text>
-            {typeof progress.percent === 'number' ? (
-              <Progress label="Operation progress" labelHidden value={progress.percent} />
-            ) : null}
+            <Row gap="xs" align="center">
+              <Spinner label="Working" labelHidden />
+              <Text size="sm">
+                {typeof progress.percent === 'number' ? `${progress.percent}% · ` : ''}{progress.message}
+              </Text>
+            </Row>
+            <Progress label="Operation progress" labelHidden value={progress.percent ?? 8} />
           </Stack>
         </Callout>
       ) : null}
@@ -247,139 +304,205 @@ export default function RepoShelfPanel() {
       <Tabs label="RepoShelf views" value={activeTab} onChange={(v) => set(activeTabAtom, v)}>
         <Tab value="orca" label={`Orca Projects (${orcaProjects.length})`}>
           <List>
-            {orcaProjects.map((op: OrcaProjectRow, idx: number) => (
-              <ListItem
-                key={`${op.orcaProjectId}-${idx}`}
-                title={op.orcaName}
-                description={`${op.branch ?? 'no branch'} · ${op.localBytes > 0 ? formatBytes(op.localBytes) : 'not on disk'}${op.githubRepo ? ` · ${op.githubRepo}` : ''}`}
-              >
-                <Row gap="xs" align="center" wrap>
-                  {op.hasWarningTriangle ? <Badge tone="danger">⚠️ missing</Badge> : null}
-                  {op.orcaHidden ? <Badge tone="neutral">hidden</Badge> : null}
-                  <Badge tone={stateBadgeTone(op.state)}>{op.state}</Badge>
-                  {op.state === 'shelved' || op.state === 'cloud' || op.hasWarningTriangle ? (
-                    <Button
-                      size="sm"
-                      disabled={busyTarget === op.orcaProjectId}
-                      onPress={() =>
-                        void runAction(op.orcaProjectId, 'reposhelf.wake', {
-                          target: op.repoName ?? op.orcaName,
-                          dir: op.orcaPath || undefined,
-                          workspaceId: op.workspaceIds[0],
-                        })
-                      }
-                    >
-                      Wake
-                    </Button>
-                  ) : (
-                    <>
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={busyTarget === op.orcaProjectId}
-                        onPress={() =>
-                          void runAction(op.orcaProjectId, 'reposhelf.dehydrate', {
-                            target: op.orcaPath || op.orcaName,
-                          })
-                        }
-                      >
-                        Dehydrate
-                      </Button>
-                      <Button
-                        size="sm"
-                        disabled={busyTarget === op.orcaProjectId}
-                        onPress={() =>
-                          void runAction(op.orcaProjectId, 'reposhelf.shelve', {
-                            target: op.orcaPath || op.orcaName,
-                          })
-                        }
-                      >
-                        Shelve
-                      </Button>
-                    </>
-                  )}
-                </Row>
-              </ListItem>
-            ))}
+            {orcaProjects.map((op: OrcaProjectRow, idx: number) => {
+              const isBusy = busyTarget === op.orcaProjectId;
+              return (
+                <ListItem
+                  key={`${op.orcaProjectId}-${idx}`}
+                  title={op.orcaName}
+                  description={`${op.branch ?? 'no branch'} · ${op.localBytes > 0 ? formatBytes(op.localBytes) : 'not on disk'}${op.githubRepo ? ` · ${op.githubRepo}` : ''}`}
+                >
+                  <Stack gap="xs">
+                    <Row gap="xs" align="center" wrap>
+                      {op.hasWarningTriangle ? <Badge tone="danger">⚠️ missing</Badge> : null}
+                      {op.orcaHidden ? <Badge tone="neutral">hidden</Badge> : null}
+                      <Badge tone={stateBadgeTone(op.state)}>{op.state}</Badge>
+                      {op.state === 'shelved' || op.state === 'cloud' || op.hasWarningTriangle ? (
+                        <Button
+                          size="sm"
+                          disabled={isBusy}
+                          onPress={() =>
+                            void runAction(
+                              op.orcaProjectId,
+                              'reposhelf.wake',
+                              {
+                                target: op.repoName ?? op.orcaName,
+                                dir: op.orcaPath || undefined,
+                                workspaceId: op.workspaceIds[0],
+                              },
+                              { operation: 'wake', label: op.orcaName }
+                            )
+                          }
+                        >
+                          {isBusy ? 'Waking…' : 'Wake'}
+                        </Button>
+                      ) : (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={isBusy}
+                            onPress={() =>
+                              void runAction(
+                                op.orcaProjectId,
+                                'reposhelf.dehydrate',
+                                { target: op.orcaPath || op.orcaName },
+                                { operation: 'dehydrate', label: op.orcaName }
+                              )
+                            }
+                          >
+                            {isBusy && progress?.operation === 'dehydrate' ? 'Dehydrating…' : 'Dehydrate'}
+                          </Button>
+                          <Button
+                            size="sm"
+                            disabled={isBusy}
+                            onPress={() =>
+                              void runAction(
+                                op.orcaProjectId,
+                                'reposhelf.shelve',
+                                { target: op.orcaPath || op.orcaName },
+                                { operation: 'shelve', label: op.orcaName }
+                              )
+                            }
+                          >
+                            {isBusy && progress?.operation === 'shelve' ? 'Shelving…' : 'Shelve'}
+                          </Button>
+                        </>
+                      )}
+                    </Row>
+                    {isBusy ? (
+                      <Stack gap="xs">
+                        <Row gap="xs" align="center">
+                          <Spinner label="Working" labelHidden />
+                          <Text size="sm">
+                            {typeof progress?.percent === 'number' ? `${progress.percent}% · ` : ''}
+                            {progress?.message ?? 'Working…'}
+                          </Text>
+                        </Row>
+                        <Progress label="Project progress" labelHidden value={progress?.percent ?? 8} />
+                      </Stack>
+                    ) : null}
+                  </Stack>
+                </ListItem>
+              );
+            })}
           </List>
         </Tab>
 
         <Tab value="local" label={`All Local (${localProjects.length})`}>
           <List>
-            {localProjects.map((p: RepoShelfProjectRow, idx: number) => (
-              <ListItem
-                key={`${p.path || p.name}-${idx}`}
-                title={`${p.starred ? '★ ' : ''}${p.name}`}
-                description={`${formatBytes(p.localBytes)} · ${p.branch ?? 'git'}${p.dirty ? ' · dirty' : ''}${p.githubRepo ? ` · ${p.githubRepo}` : ''}`}
-              >
-                <Row gap="xs" align="center" wrap>
-                  <Badge tone={stateBadgeTone(p.state)}>{p.state}</Badge>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={busyTarget === p.name}
-                    onPress={() =>
-                      void runAction(p.name, 'reposhelf.star', {
-                        target: p.name,
-                        starred: !p.starred,
-                      })
-                    }
-                  >
-                    {p.starred ? 'Unstar' : 'Star'}
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={busyTarget === p.name}
-                    onPress={() =>
-                      void runAction(p.name, 'reposhelf.dehydrate', {
-                        target: p.path || p.name,
-                      })
-                    }
-                  >
-                    Dehydrate
-                  </Button>
-                  <Button
-                    size="sm"
-                    disabled={busyTarget === p.name}
-                    onPress={() =>
-                      void runAction(p.name, 'reposhelf.shelve', {
-                        target: p.path || p.name,
-                      })
-                    }
-                  >
-                    Shelve
-                  </Button>
-                </Row>
-              </ListItem>
-            ))}
+            {localProjects.map((p: RepoShelfProjectRow, idx: number) => {
+              const isBusy = busyTarget === p.name;
+              return (
+                <ListItem
+                  key={`${p.path || p.name}-${idx}`}
+                  title={`${p.starred ? '★ ' : ''}${p.name}`}
+                  description={`${formatBytes(p.localBytes)} · ${p.branch ?? 'git'}${p.dirty ? ' · dirty' : ''}${p.githubRepo ? ` · ${p.githubRepo}` : ''}`}
+                >
+                  <Stack gap="xs">
+                    <Row gap="xs" align="center" wrap>
+                      <Badge tone={stateBadgeTone(p.state)}>{p.state}</Badge>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={isBusy}
+                        onPress={() => void toggleStarOptimistic(p.name, !p.starred)}
+                      >
+                        {p.starred ? 'Unstar' : 'Star'}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={isBusy}
+                        onPress={() =>
+                          void runAction(
+                            p.name,
+                            'reposhelf.dehydrate',
+                            { target: p.path || p.name },
+                            { operation: 'dehydrate', label: p.name }
+                          )
+                        }
+                      >
+                        {isBusy && progress?.operation === 'dehydrate' ? 'Dehydrating…' : 'Dehydrate'}
+                      </Button>
+                      <Button
+                        size="sm"
+                        disabled={isBusy}
+                        onPress={() =>
+                          void runAction(
+                            p.name,
+                            'reposhelf.shelve',
+                            { target: p.path || p.name },
+                            { operation: 'shelve', label: p.name }
+                          )
+                        }
+                      >
+                        {isBusy && progress?.operation === 'shelve' ? 'Shelving…' : 'Shelve'}
+                      </Button>
+                    </Row>
+                    {isBusy ? (
+                      <Stack gap="xs">
+                        <Row gap="xs" align="center">
+                          <Spinner label="Working" labelHidden />
+                          <Text size="sm">
+                            {typeof progress?.percent === 'number' ? `${progress.percent}% · ` : ''}
+                            {progress?.message ?? 'Working…'}
+                          </Text>
+                        </Row>
+                        <Progress label="Project progress" labelHidden value={progress?.percent ?? 8} />
+                      </Stack>
+                    ) : null}
+                  </Stack>
+                </ListItem>
+              );
+            })}
           </List>
         </Tab>
 
         <Tab value="cloud" label={`GitHub Cloud (${cloudProjects.length})`}>
           <List>
-            {cloudProjects.map((p: RepoShelfProjectRow, idx: number) => (
-              <ListItem
-                key={`${p.githubRepo ?? p.name}-${idx}`}
-                title={`${p.starred ? '★ ' : ''}${p.name}`}
-                description={`${p.githubRepo ?? 'GitHub'}${p.branch ? ` · ${p.branch}` : ''}`}
-              >
-                <Row gap="xs" align="center" wrap>
-                  <Badge tone={stateBadgeTone(p.state)}>{p.state}</Badge>
-                  <Button
-                    size="sm"
-                    disabled={busyTarget === p.name}
-                    onPress={() =>
-                      void runAction(p.name, 'reposhelf.wake', {
-                        target: p.githubRepo ?? p.name,
-                      })
-                    }
-                  >
-                    Download &amp; Wake
-                  </Button>
-                </Row>
-              </ListItem>
-            ))}
+            {cloudProjects.map((p: RepoShelfProjectRow, idx: number) => {
+              const isBusy = busyTarget === p.name;
+              return (
+                <ListItem
+                  key={`${p.githubRepo ?? p.name}-${idx}`}
+                  title={`${p.starred ? '★ ' : ''}${p.name}`}
+                  description={`${p.githubRepo ?? 'GitHub'}${p.branch ? ` · ${p.branch}` : ''}`}
+                >
+                  <Stack gap="xs">
+                    <Row gap="xs" align="center" wrap>
+                      <Badge tone={stateBadgeTone(p.state)}>{p.state}</Badge>
+                      <Button
+                        size="sm"
+                        disabled={isBusy}
+                        onPress={() =>
+                          void runAction(
+                            p.name,
+                            'reposhelf.wake',
+                            { target: p.githubRepo ?? p.name },
+                            { operation: 'wake', label: p.name }
+                          )
+                        }
+                      >
+                        {isBusy ? 'Waking…' : 'Download & Wake'}
+                      </Button>
+                    </Row>
+                    {isBusy ? (
+                      <Stack gap="xs">
+                        <Row gap="xs" align="center">
+                          <Spinner label="Working" labelHidden />
+                          <Text size="sm">
+                            {typeof progress?.percent === 'number' ? `${progress.percent}% · ` : ''}
+                            {progress?.message ?? 'Working…'}
+                          </Text>
+                        </Row>
+                        <Progress label="Project progress" labelHidden value={progress?.percent ?? 8} />
+                      </Stack>
+                    ) : null}
+                  </Stack>
+                </ListItem>
+              );
+            })}
           </List>
         </Tab>
 
@@ -388,7 +511,7 @@ export default function RepoShelfPanel() {
             <Row gap="sm" align="center" wrap>
               <Button
                 size="sm"
-                variant="secondary"
+                variant="outline"
                 disabled={busyTarget === 'batch-plan'}
                 onPress={() => void loadBatchPlan('non-starred')}
               >
@@ -398,10 +521,15 @@ export default function RepoShelfPanel() {
                 size="sm"
                 disabled={busyTarget === 'batch-exec'}
                 onPress={() =>
-                  void runAction('batch-exec', 'reposhelf.batchExecute', { scope: 'non-starred' })
+                  void runAction(
+                    'batch-exec',
+                    'reposhelf.batchExecute',
+                    { scope: 'non-starred' },
+                    { operation: 'batch', label: 'non-starred' }
+                  )
                 }
               >
-                Offload All Non-Starred to Private GitHub
+                {busyTarget === 'batch-exec' ? 'Offloading…' : 'Offload All Non-Starred to Private GitHub'}
               </Button>
             </Row>
 

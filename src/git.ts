@@ -1,8 +1,8 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileAsync, tryExecFile } from './exec.js';
-import type { GitInspection } from './types.js';
+import { execFileAsync, execFileStream, tryExecFile, tryExecFileStream } from './exec.js';
+import type { GitInspection, ProgressDetail } from './types.js';
 
 export function parseGitHubOwnerRepo(remoteUrl: string | null): string | null {
   if (!remoteUrl) return null;
@@ -283,28 +283,124 @@ export async function addRemote(repoPath: string, name: string, url: string): Pr
   await execFileAsync('git', ['remote', 'add', name, url], { cwd: repoPath });
 }
 
+const GIT_PROGRESS_WEIGHTS: Array<{
+  pattern: RegExp;
+  start: number;
+  end: number;
+}> = [
+  { pattern: /Counting objects:\s+(\d+)%/i, start: 0.0, end: 0.12 },
+  { pattern: /Compressing objects:\s+(\d+)%/i, start: 0.12, end: 0.2 },
+  { pattern: /Receiving objects:\s+(\d+)%/i, start: 0.2, end: 0.75 },
+  { pattern: /Resolving deltas:\s+(\d+)%/i, start: 0.75, end: 0.9 },
+  { pattern: /Updating files:\s+(\d+)%/i, start: 0.9, end: 1.0 },
+];
+
+export function parseGitProgressLine(
+  line: string,
+  rangeStart: number,
+  rangeEnd: number
+): { message: string; percent?: number } | null {
+  const cleaned = line.replace(/^remote:\s*/i, '').trim();
+  if (!cleaned) return null;
+
+  for (const w of GIT_PROGRESS_WEIGHTS) {
+    const m = cleaned.match(w.pattern);
+    if (m) {
+      const subPct = Math.max(0, Math.min(100, Number(m[1])));
+      const frac = w.start + (w.end - w.start) * (subPct / 100);
+      const percent = Math.round(rangeStart + (rangeEnd - rangeStart) * frac);
+      return { message: cleaned, percent };
+    }
+  }
+
+  if (/^(Enumerating objects|Cloning into)/i.test(cleaned)) {
+    return { message: cleaned };
+  }
+
+  return null;
+}
+
+function makeGitProgressEmitter(
+  rangeStart: number,
+  rangeEnd: number,
+  phase: string,
+  onProgress?: (step: string, detail?: ProgressDetail) => void
+): (line: string) => void {
+  if (!onProgress) return () => {};
+  let lastPercent = rangeStart;
+  let lastEmitAt = 0;
+  let lastBucket = '';
+
+  return (line: string) => {
+    const parsed = parseGitProgressLine(line, rangeStart, rangeEnd);
+    if (!parsed) return;
+
+    const bucket = parsed.message.split(':')[0] ?? '';
+    const nextPercent =
+      typeof parsed.percent === 'number'
+        ? Math.max(lastPercent, Math.min(rangeEnd, parsed.percent))
+        : lastPercent;
+
+    const now = Date.now();
+    const phaseChanged = bucket !== lastBucket;
+    const finished = parsed.message.includes('100%') || parsed.message.includes('done.');
+    if (!phaseChanged && !finished && now - lastEmitAt < 125) {
+      return;
+    }
+
+    lastPercent = nextPercent;
+    lastBucket = bucket;
+    lastEmitAt = now;
+    onProgress(parsed.message, {
+      message: parsed.message,
+      percent: nextPercent,
+      phase,
+    });
+  };
+}
+
 export async function clonePartialWithFallback(
   remoteUrl: string,
   targetDir: string,
-  fullClone = false
+  fullClone = false,
+  onProgress?: (step: string, detail?: ProgressDetail) => void
 ): Promise<void> {
   if (!fullClone) {
-    const partial = await tryExecFile('git', ['clone', '--filter=blob:none', remoteUrl, targetDir]);
+    const partial = await tryExecFileStream(
+      'git',
+      ['clone', '--progress', '--filter=blob:none', remoteUrl, targetDir],
+      {
+        timeoutMs: 300_000,
+        onStderrLine: makeGitProgressEmitter(15, 78, 'clone', onProgress),
+      }
+    );
     if (partial.ok) {
       return;
     }
   }
-  await execFileAsync('git', ['clone', remoteUrl, targetDir]);
+  await execFileStream('git', ['clone', '--progress', remoteUrl, targetDir], {
+    timeoutMs: 300_000,
+    onStderrLine: makeGitProgressEmitter(15, 78, 'clone', onProgress),
+  });
 }
 
 export async function restoreWipSnapshot(
   repoPath: string,
   wipRef: string,
   baseBranch: string,
-  baseSha: string | null
+  baseSha: string | null,
+  onProgress?: (step: string, detail?: ProgressDetail) => void
 ): Promise<void> {
   const localRestoreRef = 'refs/reposhelf/restore';
-  await execFileAsync('git', ['fetch', 'origin', `${wipRef}:${localRestoreRef}`], { cwd: repoPath });
+  await execFileStream(
+    'git',
+    ['fetch', '--progress', 'origin', `${wipRef}:${localRestoreRef}`],
+    {
+      cwd: repoPath,
+      timeoutMs: 300_000,
+      onStderrLine: makeGitProgressEmitter(79, 85, 'wip', onProgress),
+    }
+  );
 
   if (baseSha) {
     await execFileAsync('git', ['checkout', '-B', baseBranch, baseSha], { cwd: repoPath });

@@ -304,7 +304,14 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
                 largeFileStrategy: parseLargeFileStrategy(body.largeFileStrategy),
                 note: typeof body.note === 'string' && body.note.trim() ? body.note.trim() : undefined,
                 roots: activeRoots,
-                onProgress: (msg) => job.emit({ type: 'step', name, message: msg }),
+                onProgress: (msg, detail) =>
+                  job.emit({
+                    type: 'step',
+                    name,
+                    message: msg,
+                    percent: detail?.percent,
+                    phase: detail?.phase,
+                  }),
               });
               job.emit({
                 type: 'item-done',
@@ -341,6 +348,64 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
             roots: activeRoots,
           });
           sendJson(res, 200, result);
+          return;
+        }
+
+        if (url.pathname === '/api/wake/start') {
+          const target = String(body.target ?? '');
+          if (!target) {
+            sendJson(res, 400, { error: 'Missing target' });
+            return;
+          }
+          const job = createJob();
+          const name = target.split('/').pop() || target;
+          job.emit({ type: 'start', mode: 'wake', total: 1, readyCount: 1, name });
+          job.emit({ type: 'item-start', index: 1, total: 1, name, branch: '', sizeBytes: 0 });
+          void (async () => {
+            try {
+              const result = await executeWake(target, {
+                dir: typeof body.dir === 'string' && body.dir.trim() ? body.dir.trim() : undefined,
+                install: Boolean(body.install),
+                fullClone: Boolean(body.full),
+                roots: activeRoots,
+                onProgress: (msg, detail) =>
+                  job.emit({
+                    type: 'step',
+                    name,
+                    message: msg,
+                    percent: detail?.percent,
+                    phase: detail?.phase,
+                  }),
+              });
+              job.emit({
+                type: 'item-done',
+                index: 1,
+                total: 1,
+                name: result.name,
+                status: 'ok',
+                sizeBytes: result.sizeBytes,
+                freedBytes: 0,
+                destPath: result.destPath,
+                branch: result.branch,
+                restoredWip: result.restoredWip,
+                restoredVaultCount: result.restoredVaultFiles.length,
+              });
+              job.finish({ type: 'done', mode: 'wake', result });
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              job.emit({
+                type: 'item-done',
+                index: 1,
+                total: 1,
+                name,
+                status: 'error',
+                freedBytes: 0,
+                message: msg,
+              });
+              job.finish({ type: 'error', error: msg });
+            }
+          })();
+          sendJson(res, 200, { jobId: job.id });
           return;
         }
 

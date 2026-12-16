@@ -1,6 +1,6 @@
 {
   "name": "reposhelf",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "iCloud Smart Sync for GitHub repositories — dehydrate build bloat, shelve messy WIP + .env to GitHub, and wake projects on demand.",
   "type": "module",
   "bin": {
