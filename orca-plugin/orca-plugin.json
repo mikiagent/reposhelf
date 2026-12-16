@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "reposhelf",
   "name": "RepoShelf",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "description": "Tie Orca projects to GitHub via RepoShelf — offload local repos, wake cloud projects, and track Mac SSD usage.",
   "engines": {
     "orca": ">=1.4.248"

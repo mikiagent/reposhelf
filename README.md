@@ -10,7 +10,15 @@ Every project in your workspace lives in one of three states (plus `cloud` for u
 
 1. **Active** — Full working copy on disk, dependencies installed, ready to run.
 2. **Dehydrated** — Source code stays local and searchable, while verified rebuildable bloat (`node_modules`, `.venv`, `target/`, `.next/`, `build/`, `dist/`, etc.) is stripped. Often frees 80–95% of disk space without touching GitHub.
-3. **Shelved** — Everything is safely pushed to GitHub (including dirty/untracked WIP via a non-destructive snapshot ref) and `.env` / local secrets are encrypted into a tiny local AES-256-GCM vault. The local folder is replaced with a lightweight `.reposhelf.json` stub (or removed with `--no-stub`) and can be woken up anytime.
+3. **Shelved** — Everything is safely pushed to GitHub (including dirty/untracked WIP via a non-destructive snapshot ref) and `.env` / `.p8` local secrets stay 100% local on this Mac (either kept untouched in the stub folder via `keep-local`, or encrypted in `~/.reposhelf/vault` via macOS Keychain). The local folder is replaced with a lightweight `.reposhelf.json` stub (or removed with `--no-stub`) and can be woken up anytime.
+
+### Dehydrate vs. Shelve vs. Wake
+
+| Action | What it deletes locally | Touches GitHub? | Keeps source code & `.git`? | `.env` / `.p8` secrets | How to undo |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Dehydrate** | Gitignored rebuildable caches only (`node_modules`, `target`, `.next`, `Pods`, `.venv`) | **No** | **Yes** | Untouched in place | Run `npm install` / `cargo build` |
+| **Shelve** | Source code, `.git`, and build artifacts (leaves `.reposhelf.json` stub) | **Yes** (pushes code + WIP + `REPOSHELF_HANDOFF.md` to private `dehydrated/...` branch & verifies SHA) | **No** (stored on GitHub) | **Stays local on this Mac** (`keep-local` in stub folder by default in UI/Orca, or local AES-256-GCM vault) — **never uploaded** | Click **Wake** / run `reposhelf wake` |
+| **Wake** | Replaces stub folder with full restored repo | **Yes** (partial clone + replays WIP + cleans temp ref) | Restores full repo | Kept/restored in place with original `0600` permissions | — |
 
 ## Safety Guarantees
 
@@ -18,7 +26,7 @@ RepoShelf is designed around strict data-loss prevention:
 
 - **Never touches your `.git/index`** when snapshotting uncommitted work (uses a temporary `GIT_INDEX_FILE`).
 - **Keeps `main` and `dev` clean** — dirty repos and linked Git worktrees are pushed to `refs/heads/dehydrated/<branch>/<dir>-<ts>` by default (pass `--push-branch` to push clean commits directly).
-- **Never leaks `.env` secrets** — both ignored and untracked `.env*` / secret files are excluded from `dehydrated/` snapshots and stored in the local AES-256-GCM vault.
+- **Never leaks `.env` / `.p8` secrets** — secrets are **NEVER uploaded to GitHub** (always excluded from `dehydrated/` snapshots). In `keep-local` mode (default in Web UI & Orca plugin, `--keep-secrets` on CLI), keys stay untouched right inside the stub folder; in `vault` mode (`--vault-secrets`), they are encrypted locally into `~/.reposhelf/vault/` with a macOS Keychain key.
 - **Linked Git worktree support** — detects `.git` file worktrees, gives each worktree its own registry & vault key, and prunes worktree metadata on the main repo when shelved.
 - **AI-agent handoff docs (`REPOSHELF_HANDOFF.md` + `.reposhelf/handoff.json`)** — every `dehydrated/` snapshot commit automatically includes a structured handoff README and JSON manifest describing what was in progress, recent commits, changed/untracked files, vaulted secret filenames (never values), and exact git/install commands to resume—plus an optional `--note "..."` from the CLI or Web UI. Automatically stripped on `reposhelf wake`.
 - **Large-file spillover (`--spillover-releases` / `--exclude-large`)** — files over 95 MB can be automatically uploaded to a `reposhelf-assets` GitHub Release (up to 2 GB/file, verified by SHA-256) and re-downloaded on `wake`, or excluded cleanly.

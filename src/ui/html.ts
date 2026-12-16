@@ -272,6 +272,29 @@ export function renderDashboardHtml(sessionToken: string): string {
       font-weight: 700;
       font-variant-numeric: tabular-nums;
     }
+    .guide-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+    .guide-card {
+      background: #101420;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--muted);
+    }
+    .guide-card strong {
+      color: var(--text);
+      display: inline-block;
+      margin-bottom: 3px;
+    }
+    .guide-card code {
+      font-size: 11px;
+    }
     .toolbar {
       display: flex;
       justify-content: space-between;
@@ -653,8 +676,8 @@ export function renderDashboardHtml(sessionToken: string): string {
         <div class="pie-header-row">
           <h2 id="legendTitle">Disk Slices by Local Branch</h2>
           <div class="pie-cta-row">
-            <button id="dehydrateAllBtn">Dehydrate All Bloat</button>
-            <button class="warn" id="batchOffloadBtn">Batch Offload to GitHub</button>
+            <button id="dehydrateAllBtn" title="Strip gitignored build/dependency caches across all local projects — keeps source code, .git, and .env keys local">Dehydrate All Bloat</button>
+            <button class="warn" id="batchOffloadBtn" title="Push selected local branches + dirty WIP to private GitHub dehydrated/... branches and free Mac SSD space — secrets stay local">Batch Offload to GitHub</button>
           </div>
         </div>
         <div class="legend-list" id="pieLegend"></div>
@@ -677,6 +700,21 @@ export function renderDashboardHtml(sessionToken: string): string {
       <div class="stat-card">
         <div class="stat-label">Shelved / Cloud</div>
         <div class="stat-value" id="statCloud">—</div>
+      </div>
+    </section>
+
+    <section class="guide-strip" aria-label="How RepoShelf actions work">
+      <div class="guide-card">
+        <strong>Dehydrate — Local Cache Cleanup</strong><br>
+        Deletes only gitignored rebuildable caches (<code>node_modules</code>, <code>target</code>, <code>.next</code>, <code>Pods</code>, <code>.venv</code>). Keeps all source code, <code>.git</code>, and <code>.env</code> keys intact — never touches GitHub.
+      </div>
+      <div class="guide-card">
+        <strong>Shelve — Offload to GitHub</strong><br>
+        Pushes code + uncommitted WIP (<code>REPOSHELF_HANDOFF.md</code>) to a private <code>dehydrated/...</code> branch, verifies remote SHA, and frees SSD space. <code>.env</code>/<code>.p8</code> keys stay local — never uploaded.
+      </div>
+      <div class="guide-card">
+        <strong>Wake — Restore on Demand</strong><br>
+        Restores a shelved or cloud repo via fast partial clone, replays uncommitted WIP, and merges your local keys back into the folder.
       </div>
     </section>
 
@@ -1637,6 +1675,7 @@ export function renderDashboardHtml(sessionToken: string): string {
         '</div>';
 
       const body =
+        '<p style="color:var(--muted);font-size:12px;">Shelve pushes your code + uncommitted WIP to GitHub and removes the local folder (unlike Dehydrate, which only deletes caches like <code>node_modules</code>).</p>' +
         '<p><strong>Project:</strong> ' + esc(plan.name) + ' (' + fmtBytes(plan.localSizeBytes) + ')</p>' +
         '<p><strong>Git Action:</strong> ' + esc(plan.gitAction) + ' on branch <code>' + esc(plan.branch) + '</code></p>' +
         targetRefHtml +
@@ -1874,6 +1913,7 @@ export function renderDashboardHtml(sessionToken: string): string {
         if (p.localPath && p.reclaimableBytes > 0 && p.state !== 'shelved') {
           const btn = document.createElement('button');
           btn.textContent = 'Dehydrate';
+          btn.title = 'Delete only gitignored build/dependency caches (node_modules, target, .next). Keeps code, .git, and .env keys local.';
           btn.onclick = () => handleDehydrate(p, btn);
           actions.appendChild(btn);
         }
@@ -1881,6 +1921,7 @@ export function renderDashboardHtml(sessionToken: string): string {
           const btn = document.createElement('button');
           btn.className = 'warn';
           btn.textContent = 'Shelve';
+          btn.title = 'Push code + uncommitted WIP to a private GitHub dehydrated/... branch, verify SHA, and free local SSD space (keys stay local).';
           btn.onclick = () => handleShelve(p);
           actions.appendChild(btn);
         }
@@ -1888,12 +1929,14 @@ export function renderDashboardHtml(sessionToken: string): string {
           const btn = document.createElement('button');
           btn.className = 'primary';
           btn.textContent = 'Wake';
+          btn.title = 'Clone repo from GitHub, replay any saved WIP snapshot, and restore your local .env/key files.';
           btn.onclick = () => handleWake(p, btn);
           actions.appendChild(btn);
         }
         if (p.githubRepo) {
           const btn = document.createElement('button');
           btn.textContent = 'Peek';
+          btn.title = 'Browse files in this GitHub repository without cloning it locally.';
           btn.onclick = () => handlePeek(p.githubRepo, '');
           actions.appendChild(btn);
         }

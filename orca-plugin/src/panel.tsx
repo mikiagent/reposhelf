@@ -3,6 +3,7 @@ import {
   Button,
   Callout,
   Card,
+  Collapsible,
   EmptyState,
   Heading,
   List,
@@ -330,6 +331,27 @@ export default function RepoShelfPanel() {
           <Text size="sm">
             🔒 Secrets (.env, .p8) stay local on this Mac — never uploaded to GitHub.
           </Text>
+
+          <Text size="sm">
+            Dehydrate = strip caches locally · Shelve = push WIP to GitHub &amp; free SSD · Wake = restore
+          </Text>
+
+          <Collapsible
+            title="How Dehydrate, Shelve & Wake work"
+            description="What each button changes locally and on GitHub"
+          >
+            <Stack gap="xs">
+              <Text size="sm">
+                Dehydrate: Strips gitignored build &amp; dependency caches (node_modules, target, .next, Pods). Keeps all source code, .git, and .env keys local — never touches GitHub.
+              </Text>
+              <Text size="sm">
+                Shelve: Pushes code + uncommitted WIP (REPOSHELF_HANDOFF.md) to a private dehydrated/... branch on GitHub, verifies the remote SHA, frees local SSD space, and hides the project in Orca&apos;s sidebar to prevent ⚠️ warnings. Secrets stay local on this Mac (kept in-folder or Mac Keychain vault — never uploaded).
+              </Text>
+              <Text size="sm">
+                Wake: Restores a shelved or cloud repo from GitHub via partial clone, replays uncommitted WIP, merges your local keys back in, unhides the project in Orca, and opens its workspace.
+              </Text>
+            </Stack>
+          </Collapsible>
         </Stack>
       </Card>
 
@@ -400,6 +422,7 @@ export default function RepoShelfPanel() {
                         <Button
                           size="sm"
                           disabled={isBusy}
+                          tooltip="Clone from GitHub, replay WIP, restore local keys, unhide in Orca, and open workspace"
                           onPress={() =>
                             void startJob(
                               op.orcaProjectId,
@@ -421,6 +444,7 @@ export default function RepoShelfPanel() {
                             size="sm"
                             variant="outline"
                             disabled={isBusy}
+                            tooltip="Delete only gitignored caches (node_modules, target, .next). Keeps code, .git, and keys local."
                             onPress={() =>
                               void startJob(
                                 op.orcaProjectId,
@@ -435,6 +459,7 @@ export default function RepoShelfPanel() {
                           <Button
                             size="sm"
                             disabled={isBusy}
+                            tooltip="Push code + dirty WIP to private GitHub, free local SSD space, and hide in Orca (keys stay local)."
                             onPress={() =>
                               void startJob(
                                 op.orcaProjectId,
@@ -494,6 +519,7 @@ export default function RepoShelfPanel() {
                         size="sm"
                         variant="outline"
                         disabled={isBusy}
+                        tooltip="Delete only gitignored caches (node_modules, target, .next). Keeps code, .git, and keys local."
                         onPress={() =>
                           void startJob(
                             p.name,
@@ -508,6 +534,7 @@ export default function RepoShelfPanel() {
                       <Button
                         size="sm"
                         disabled={isBusy}
+                        tooltip="Push code + dirty WIP to private GitHub and free local SSD space (keys stay local)."
                         onPress={() =>
                           void startJob(
                             p.name,
@@ -556,6 +583,7 @@ export default function RepoShelfPanel() {
                       <Button
                         size="sm"
                         disabled={isBusy}
+                        tooltip="Clone from GitHub, replay WIP, restore local keys, unhide in Orca, and open workspace"
                         onPress={() =>
                           void startJob(
                             p.name,
