@@ -643,7 +643,7 @@ export function renderDashboardHtml(sessionToken: string): string {
         if (p.branch) metaParts.push('branch: ' + p.branch);
         if (p.dirtySummary) metaParts.push('⚠ ' + p.dirtySummary);
         if (p.hasVault) metaParts.push('🔐 ' + p.vaultFileCount + ' vaulted');
-        if (p.localPath) metaParts.push(p.localPath.replace(/^\/Users\/[^/]+/, '~'));
+        if (p.localPath) metaParts.push(p.localPath.replace(/^[/]Users[/][^/]+/, '~'));
 
         const ghLinkHtml = p.githubRepo
           ? '<a class="gh-link" href="https://github.com/' + esc(p.githubRepo) + '" target="_blank" rel="noreferrer">↗</a>'
