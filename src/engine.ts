@@ -29,6 +29,7 @@ import {
   writeStubFiles,
 } from './config.js';
 import { execFileAsync } from './exec.js';
+import { formatBytes } from './format.js';
 import {
   addRemote,
   buildDehydratedRefName,
@@ -1176,9 +1177,129 @@ export async function executeShelve(
 
 const activeWakes = new Map<string, Promise<WakeResult>>();
 
+function formatElapsedMs(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${m}:${s < 10 ? '0' : ''}${s}`;
+}
+
+async function cleanupAbandonedStagingDirs(parentDir: string, baseName: string): Promise<void> {
+  const prefix = `.${baseName}.reposhelf-waking-`;
+  const cutoff = Date.now() - 10 * 60 * 1000;
+  try {
+    const entries = await fs.readdir(parentDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !entry.name.startsWith(prefix)) continue;
+      const fullPath = path.join(parentDir, entry.name);
+      try {
+        const st = await fs.stat(fullPath);
+        if (st.mtimeMs < cutoff) {
+          await fs.rm(fullPath, { recursive: true, force: true }).catch(() => {});
+        }
+      } catch {
+        // Ignore stat/rm race
+      }
+    }
+  } catch {
+    // Ignore readdir error
+  }
+}
+
+function startStagingDownloadWatcher(
+  stagingDir: string,
+  startedAt: number,
+  getLastStderrAt: () => number,
+  getHighestPercent: () => number,
+  emitTick: (message: string, percent: number) => void
+): () => void {
+  const packDir = path.join(stagingDir, '.git', 'objects', 'pack');
+  let prevBytes = 0;
+  let prevAt = Date.now();
+  let stopped = false;
+
+  const timer = setInterval(() => {
+    if (stopped) return;
+    void (async () => {
+      try {
+        const entries = await fs.readdir(packDir);
+        let packBytes = 0;
+        for (const name of entries) {
+          if (name.endsWith('.pack') || name.startsWith('tmp_pack_')) {
+            try {
+              const st = await fs.stat(path.join(packDir, name));
+              packBytes += st.size;
+            } catch {
+              // File may be renamed mid-stat
+            }
+          }
+        }
+        if (stopped) return;
+
+        const now = Date.now();
+        const deltaSec = Math.max(0.25, (now - prevAt) / 1000);
+        const deltaBytes = Math.max(0, packBytes - prevBytes);
+        const bytesPerSec = deltaBytes / deltaSec;
+        prevBytes = packBytes;
+        prevAt = now;
+
+        if (now - getLastStderrAt() < 1500) {
+          return;
+        }
+
+        const elapsed = formatElapsedMs(now - startedAt);
+        const asymptotic = 36 + Math.round(48 * (1 - Math.exp(-packBytes / (512 * 1024 * 1024))));
+        const nextPercent = Math.min(84, Math.max(getHighestPercent(), asymptotic));
+
+        let msg: string;
+        if (deltaBytes > 0) {
+          msg = `Downloading blobs from GitHub: ${formatBytes(packBytes)} (${formatBytes(bytesPerSec)}/s) · ${elapsed}`;
+        } else if (packBytes > 1024 * 1024) {
+          msg = `Indexing & extracting files (${formatBytes(packBytes)} downloaded) · ${elapsed}`;
+        } else {
+          msg = `Waiting for GitHub pack transfer… · ${elapsed}`;
+        }
+        emitTick(msg, nextPercent);
+      } catch {
+        // Pack dir may not exist yet during early clone setup
+      }
+    })();
+  }, 1000);
+
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
+}
+
 export async function executeWake(target: string, options: WakeOptions = {}): Promise<WakeResult> {
+  let highestPercent = 0;
+  let lastProgressAt = Date.now();
+  const forwardProgress = (
+    message: string,
+    detail?: { message: string; percent?: number; phase?: string },
+    fromWatcher = false
+  ): void => {
+    const pct =
+      typeof detail?.percent === 'number'
+        ? Math.max(highestPercent, Math.min(100, Math.round(detail.percent)))
+        : highestPercent;
+    highestPercent = pct;
+    if (!fromWatcher) {
+      lastProgressAt = Date.now();
+    }
+    options.onProgress?.(message, {
+      message,
+      percent: pct,
+      phase: detail?.phase,
+    });
+  };
   const report = (message: string, percent: number, phase: string): void => {
-    options.onProgress?.(message, { message, percent, phase });
+    forwardProgress(message, { message, percent, phase });
   };
 
   report(`Resolving "${target}" metadata and destination...`, 5, 'resolve');
@@ -1289,36 +1410,56 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
   const runWake = async (): Promise<WakeResult> => {
     const parentDir = path.dirname(destPath);
     await fs.mkdir(parentDir, { recursive: true });
+    await cleanupAbandonedStagingDirs(parentDir, path.basename(destPath));
     const stagingDir = path.join(
       parentDir,
       `.${path.basename(destPath)}.reposhelf-waking-${crypto.randomBytes(4).toString('hex')}`
     );
 
-    try {
-      report(
-        `Cloning ${githubRepo ?? name} (${options.fullClone ? 'full' : 'partial'} clone)...`,
-        15,
-        'clone'
-      );
-      await clonePartialWithFallback(
-        remoteUrl,
-        stagingDir,
-        Boolean(options.fullClone),
-        options.onProgress,
-        {
-          branch,
-          noCheckout: !options.fullClone,
-        }
-      );
+    const wakeStartedAt = Date.now();
+    const stopWatcher = startStagingDownloadWatcher(
+      stagingDir,
+      wakeStartedAt,
+      () => lastProgressAt,
+      () => highestPercent,
+      (msg, pct) => {
+        forwardProgress(msg, { message: msg, percent: pct, phase: 'transfer' }, true);
+      }
+    );
 
-      let restoredWip = false;
-      if (wipRef) {
-        report(`Restoring dirty WIP snapshot (${wipRef})...`, 35, 'wip');
-        await restoreWipSnapshot(stagingDir, wipRef, branch, baseSha, options.onProgress);
-        restoredWip = true;
-      } else {
-        report(`Checking out branch ${branch}...`, 40, 'checkout');
-        await checkoutBranch(stagingDir, branch, baseSha, options.onProgress);
+    try {
+      try {
+        report(
+          `Cloning ${githubRepo ?? name} (${options.fullClone ? 'full' : 'partial'} clone)...`,
+          15,
+          'clone'
+        );
+        await clonePartialWithFallback(
+          remoteUrl,
+          stagingDir,
+          Boolean(options.fullClone),
+          (step, detail) => forwardProgress(step, detail),
+          {
+            branch,
+            noCheckout: !options.fullClone,
+          }
+        );
+
+        var restoredWip = false;
+        if (wipRef) {
+          report(`Restoring dirty WIP snapshot (${wipRef})...`, 35, 'wip');
+          await restoreWipSnapshot(stagingDir, wipRef, branch, baseSha, (step, detail) =>
+            forwardProgress(step, detail)
+          );
+          restoredWip = true;
+        } else {
+          report(`Checking out branch ${branch}...`, 40, 'checkout');
+          await checkoutBranch(stagingDir, branch, baseSha, (step, detail) =>
+            forwardProgress(step, detail)
+          );
+        }
+      } finally {
+        stopWatcher();
       }
 
       report('Restoring encrypted .env / secret vault...', 86, 'vault');
