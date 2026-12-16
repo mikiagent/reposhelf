@@ -46,6 +46,13 @@ import {
   listGitHubRepos,
   type GitHubRepoItem,
 } from './github.js';
+import {
+  buildDehydratedCommitMessage,
+  collectHandoffManifest,
+  HANDOFF_JSON_PATH,
+  HANDOFF_MD_PATH,
+  renderHandoffMarkdown,
+} from './handoff.js';
 import type {
   DehydratePlan,
   DehydrateResult,
@@ -789,19 +796,38 @@ export async function executeShelve(
   let wipRef: string | null = null;
   let wipSha: string | null = null;
 
+  const pushDehydratedWithHandoff = async (
+    remote: string,
+    headSha: string | null
+  ): Promise<{ wipRef: string; wipSha: string }> => {
+    const refName = plan.targetDehydratedRef ?? buildDehydratedRefName(plan.branch, plan.targetPath);
+    const handoff = await collectHandoffManifest({
+      repoPath: plan.targetPath,
+      projectName: plan.name,
+      githubRepo,
+      isWorktree: plan.isWorktree,
+      branch: plan.branch,
+      baseSha: headSha,
+      dehydratedRef: refName,
+      vaultedFiles: vaultRelPaths,
+      strippedArtifacts: plan.reclaimableArtifacts.map((a) => a.relPath),
+      note: options.note,
+    });
+    return createAndPushWipSnapshot(plan.targetPath, remote, plan.branch, headSha, {
+      excludePaths: vaultRelPaths,
+      refName,
+      injectFiles: [
+        { path: HANDOFF_MD_PATH, content: renderHandoffMarkdown(handoff) },
+        { path: HANDOFF_JSON_PATH, content: `${JSON.stringify(handoff, null, 2)}\n` },
+      ],
+      commitMessage: buildDehydratedCommitMessage(handoff),
+    });
+  };
+
   if (plan.gitAction === 'dehydrated-tree' || plan.gitAction === 'create-and-push') {
     const git = await inspectGitRepo(plan.targetPath);
     if (git.isDirty || !git.headSha || !options.pushBranch || options.wipOnly) {
-      const snap = await createAndPushWipSnapshot(
-        plan.targetPath,
-        git.remoteName ?? remoteName,
-        plan.branch,
-        git.headSha,
-        {
-          excludePaths: vaultRelPaths,
-          refName: plan.targetDehydratedRef ?? undefined,
-        }
-      );
+      const snap = await pushDehydratedWithHandoff(git.remoteName ?? remoteName, git.headSha);
       wipRef = snap.wipRef;
       wipSha = snap.wipSha;
     } else if (git.headSha) {
@@ -822,16 +848,7 @@ export async function executeShelve(
         plan.headSha
       );
     } catch {
-      const snap = await createAndPushWipSnapshot(
-        plan.targetPath,
-        git.remoteName ?? remoteName,
-        plan.branch,
-        plan.headSha,
-        {
-          excludePaths: vaultRelPaths,
-          refName: plan.targetDehydratedRef ?? undefined,
-        }
-      );
+      const snap = await pushDehydratedWithHandoff(git.remoteName ?? remoteName, plan.headSha);
       wipRef = snap.wipRef;
       wipSha = snap.wipSha;
     }
@@ -847,16 +864,7 @@ export async function executeShelve(
       .catch(() => false);
 
     if (!refCheck) {
-      const snap = await createAndPushWipSnapshot(
-        plan.targetPath,
-        git.remoteName ?? remoteName,
-        plan.branch,
-        plan.headSha,
-        {
-          excludePaths: vaultRelPaths,
-          refName: plan.targetDehydratedRef ?? undefined,
-        }
-      );
+      const snap = await pushDehydratedWithHandoff(git.remoteName ?? remoteName, plan.headSha);
       wipRef = snap.wipRef;
       wipSha = snap.wipSha;
     }

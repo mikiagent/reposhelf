@@ -16,7 +16,7 @@ import { browseGitHubPath, getGhAuthUser, isGhAvailable } from './github.js';
 import { startUiServer } from './ui/server.js';
 import { deleteVault, inspectVault, isKeychainBacked, listVaults } from './vault.js';
 
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
 
 interface ParsedArgs {
   positional: string[];
@@ -40,7 +40,7 @@ function parseArgv(argv: string[]): ParsedArgs {
       } else {
         const key = arg.slice(2);
         const next = argv[i + 1];
-        if (next && !next.startsWith('-') && ['root', 'dir', 'port', 'sort'].includes(key)) {
+        if (next && !next.startsWith('-') && ['root', 'dir', 'port', 'sort', 'note'].includes(key)) {
           flags[key] = next;
           i += 1;
         } else {
@@ -88,6 +88,7 @@ ${c('bold', 'COMMON OPTIONS')}
   --install                  Auto-run package manager install after wake
   --full                     Perform a full clone instead of --filter=blob:none on wake
   --push-branch              Push clean unpushed commits directly to branch instead of dehydrated/
+  --note <text>              Attach a handoff note for AI agents or future you when shelving
   --keep-dehydrated          Keep temporary remote dehydrated/ branch on GitHub after wake
   --include-non-git          Include non-Git directories when scanning default roots
   --worktrees                Show only linked Git worktrees in status
@@ -219,6 +220,7 @@ async function cmdShelve(args: ParsedArgs): Promise<void> {
     isPublic: Boolean(args.flags.public),
     wipOnly: Boolean(args.flags['wip-only']),
     pushBranch: Boolean(args.flags['push-branch']),
+    note: typeof args.flags.note === 'string' ? args.flags.note : undefined,
     roots: rootFlag,
   };
 

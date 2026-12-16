@@ -5,6 +5,7 @@ export interface ExecOptions {
   env?: Record<string, string | undefined>;
   timeoutMs?: number;
   maxBuffer?: number;
+  input?: string;
 }
 
 export interface ExecResult {
@@ -42,7 +43,7 @@ export function execFileAsync(
       ? { ...process.env, ...options.env }
       : process.env;
 
-    execFile(
+    const child = execFile(
       cmd,
       args,
       {
@@ -63,6 +64,11 @@ export function execFileAsync(
         resolve({ stdout: stdout ?? '', stderr: stderr ?? '', exitCode: 0 });
       }
     );
+
+    if (options.input !== undefined && child.stdin) {
+      child.stdin.write(options.input);
+      child.stdin.end();
+    }
   });
 }
 

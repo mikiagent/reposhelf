@@ -332,3 +332,68 @@ test('8. recursive nested repo discovery finds group/subrepo while skipping node
   assert.equal(names.includes('repo'), false);
   assert.equal(names.includes('dep'), false);
 });
+
+test('9. AI agent handoff docs (REPOSHELF_HANDOFF.md + .reposhelf/handoff.json) injected on shelve and stripped on wake', async () => {
+  const { repoDir, bareDir } = await createTempRepoWithRemote('agent-handoff');
+  await fs.writeFile(path.join(repoDir, 'package.json'), '{"name":"agent-handoff"}\n');
+  await fs.writeFile(path.join(repoDir, 'package-lock.json'), '{}\n');
+  await git(repoDir, ['add', 'package.json', 'package-lock.json']);
+  await git(repoDir, ['commit', '-m', 'Add package manifest']);
+  await git(repoDir, ['push', 'origin', 'main']);
+
+  // Dirty the repo + add .env
+  await fs.writeFile(path.join(repoDir, 'index.ts'), 'export const hello = "handoff-wip";\n');
+  await fs.unlink(path.join(repoDir, 'delete-me.txt'));
+  await fs.writeFile(path.join(repoDir, 'new-feature.ts'), 'export const feat = 1;\n');
+  await fs.writeFile(path.join(repoDir, '.env'), 'SUPER_SECRET=never_in_handoff\n');
+  const expectedStatus = await git(repoDir, ['status', '--porcelain=v1', '-uall']);
+
+  const shelveRes = await executeShelve(repoDir, {
+    note: 'Paused mid-refactor on auth middleware',
+  });
+  assert.ok(shelveRes.wipSha);
+
+  // Inspect REPOSHELF_HANDOFF.md directly in the bare remote commit
+  const mdRes = await execFileAsync('git', [
+    '--git-dir',
+    bareDir,
+    'show',
+    `${shelveRes.wipSha}:REPOSHELF_HANDOFF.md`,
+  ]);
+  const md = mdRes.stdout;
+  assert.ok(md.includes('Paused mid-refactor on auth middleware'));
+  assert.ok(md.includes('Do NOT merge this branch directly into `main` or `dev`'));
+  assert.ok(md.includes('index.ts'));
+  assert.ok(md.includes('delete-me.txt'));
+  assert.ok(md.includes('new-feature.ts'));
+  assert.ok(md.includes('`.env`'));
+  assert.ok(md.includes('npm ci'));
+  assert.equal(md.includes('never_in_handoff'), false);
+
+  // Inspect .reposhelf/handoff.json
+  const jsonRes = await execFileAsync('git', [
+    '--git-dir',
+    bareDir,
+    'show',
+    `${shelveRes.wipSha}:.reposhelf/handoff.json`,
+  ]);
+  const parsed = JSON.parse(jsonRes.stdout) as {
+    note: string;
+    vaultedSecrets: string[];
+    installCommand: string;
+    workingTree: { modified: string[]; deleted: string[]; untracked: string[] };
+  };
+  assert.equal(parsed.note, 'Paused mid-refactor on auth middleware');
+  assert.deepEqual(parsed.vaultedSecrets, ['.env']);
+  assert.equal(parsed.installCommand, 'npm ci');
+  assert.ok(parsed.workingTree.modified.includes('index.ts'));
+  assert.ok(parsed.workingTree.deleted.includes('delete-me.txt'));
+  assert.ok(parsed.workingTree.untracked.includes('new-feature.ts'));
+
+  // Wake and verify temporary handoff files are cleanly stripped from working tree
+  await executeWake(repoDir);
+  await assert.rejects(() => fs.stat(path.join(repoDir, 'REPOSHELF_HANDOFF.md')));
+  await assert.rejects(() => fs.stat(path.join(repoDir, '.reposhelf', 'handoff.json')));
+  const restoredStatus = await git(repoDir, ['status', '--porcelain=v1', '-uall']);
+  assert.equal(restoredStatus, expectedStatus);
+});

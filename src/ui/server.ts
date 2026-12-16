@@ -176,6 +176,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
             force: Boolean(body.force),
             createRepo: Boolean(body.createRepo),
             noStub: Boolean(body.noStub),
+            note: typeof body.note === 'string' && body.note.trim() ? body.note.trim() : undefined,
             roots: activeRoots,
           });
           sendJson(res, 200, result);

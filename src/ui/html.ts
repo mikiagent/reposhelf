@@ -498,13 +498,21 @@ export function renderDashboardHtml(sessionToken: string): string {
         ? '<p><strong>Target Ref:</strong> <code>' + esc(plan.targetDehydratedRef) + '</code> <span style="color:var(--muted)">(keeps main &amp; dev clean)</span></p>'
         : '';
 
+      const noteOpt =
+        '<div style="margin:12px 0 6px;">' +
+        '<label for="shelveNoteInput" style="display:block;font-size:12px;color:var(--muted);margin-bottom:5px;">' +
+        'Handoff note for AI agents / future you (written to <code>REPOSHELF_HANDOFF.md</code>)' +
+        '</label>' +
+        '<input type="text" id="shelveNoteInput" placeholder="e.g. Paused mid-refactor on armor hitboxes..." style="width:100%;" />' +
+        '</div>';
+
       const body =
         '<p><strong>Project:</strong> ' + esc(plan.name) + ' (' + fmtBytes(plan.localSizeBytes) + ')</p>' +
         '<p><strong>Git Action:</strong> ' + esc(plan.gitAction) + ' on branch <code>' + esc(plan.branch) + '</code></p>' +
         targetRefHtml +
         '<p><strong>Vault Secrets:</strong> ' + (plan.vaultCandidates.length ? plan.vaultCandidates.map(f => esc(f.relPath)).join(', ') : 'none') + '</p>' +
         '<p><strong>Stub:</strong> ' + (plan.willCreateStub ? 'Leave .reposhelf.json stub' : 'Remove folder completely') + '</p>' +
-        ignoredHtml + oversizedHtml + createRepoOpt + forceOpt + blockersHtml;
+        ignoredHtml + oversizedHtml + noteOpt + createRepoOpt + forceOpt + blockersHtml;
 
       openModal('Shelve ' + p.name, body, [
         { label: 'Cancel', onClick: closeModal },
@@ -518,10 +526,12 @@ export function renderDashboardHtml(sessionToken: string): string {
             confirmBtn.disabled = true;
             confirmBtn.textContent = 'Shelving…';
             try {
+              const noteVal = document.getElementById('shelveNoteInput')?.value?.trim() || '';
               const res = await apiPost('/api/shelve', {
                 target: p.localPath,
                 createRepo: opts.createRepo,
-                force: opts.force
+                force: opts.force,
+                note: noteVal || undefined
               });
               closeModal();
               showBanner('Shelved ' + p.name + ' (' + fmtBytes(res.freedBytes) + ' freed)', 'ok');

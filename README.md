@@ -20,6 +20,7 @@ RepoShelf is designed around strict data-loss prevention:
 - **Keeps `main` and `dev` clean** — dirty repos and linked Git worktrees are pushed to `refs/heads/dehydrated/<branch>/<dir>-<ts>` by default (pass `--push-branch` to push clean commits directly).
 - **Never leaks `.env` secrets** — both ignored and untracked `.env*` / secret files are excluded from `dehydrated/` snapshots and stored in the local AES-256-GCM vault.
 - **Linked Git worktree support** — detects `.git` file worktrees, gives each worktree its own registry & vault key, and prunes worktree metadata on the main repo when shelved.
+- **AI-agent handoff docs (`REPOSHELF_HANDOFF.md` + `.reposhelf/handoff.json`)** — every `dehydrated/` snapshot commit automatically includes a structured handoff README and JSON manifest describing what was in progress, recent commits, changed/untracked files, vaulted secret filenames (never values), and exact git/install commands to resume—plus an optional `--note "..."` from the CLI or Web UI. Automatically stripped on `reposhelf wake`.
 - **Machine-wide discovery** — automatically scans `~/Documents`, `~/dev`, `~/Code`, `~/Projects`, `~/Desktop`, and `~` when no `--root` is configured.
 - **Verifies remote SHA via `git ls-remote`** before deleting any local files.
 - **Refuses to shelve** if non-ignored files exceed GitHub's file size limit (default 95 MB) or if unaccounted ignored files (e.g. local `.sqlite` databases, `.glb` assets) are present (unless `--force` is explicitly passed).

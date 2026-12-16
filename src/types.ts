@@ -160,8 +160,34 @@ export interface ShelveOptions {
   isPublic?: boolean;
   wipOnly?: boolean;
   pushBranch?: boolean;
+  note?: string;
   maxFileSizeMb?: number;
   roots?: string[];
+}
+
+export interface HandoffManifest {
+  version: 1;
+  generatedBy: 'reposhelf';
+  shelvedAt: string;
+  hostname: string;
+  projectName: string;
+  githubRepo: string | null;
+  isWorktree: boolean;
+  originalBranch: string;
+  baseSha: string | null;
+  dehydratedRef: string;
+  note: string | null;
+  workingTree: {
+    staged: string[];
+    modified: string[];
+    deleted: string[];
+    untracked: string[];
+    diffStat: string;
+  };
+  recentCommits: Array<{ sha: string; date: string; subject: string }>;
+  vaultedSecrets: string[];
+  strippedArtifacts: string[];
+  installCommand: string | null;
 }
 
 export interface ShelveResult {

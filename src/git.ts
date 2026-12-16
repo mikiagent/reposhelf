@@ -161,7 +161,12 @@ export async function createAndPushWipSnapshot(
   remote: string,
   baseBranch: string,
   headSha: string | null,
-  options: { excludePaths?: string[]; refName?: string } = {}
+  options: {
+    excludePaths?: string[];
+    refName?: string;
+    injectFiles?: Array<{ path: string; content: string }>;
+    commitMessage?: string;
+  } = {}
 ): Promise<{ wipRef: string; wipSha: string }> {
   const wipRef = options.refName ?? buildDehydratedRefName(baseBranch, repoPath);
   const tmpIndex = path.join(os.tmpdir(), `reposhelf-idx-${process.pid}-${Date.now()}`);
@@ -189,10 +194,27 @@ export async function createAndPushWipSnapshot(
       );
     }
 
+    if (options.injectFiles && options.injectFiles.length > 0) {
+      for (const file of options.injectFiles) {
+        const hashRes = await execFileAsync('git', ['hash-object', '-w', '--stdin'], {
+          cwd: repoPath,
+          input: file.content,
+        });
+        const blobSha = hashRes.stdout.trim();
+        await execFileAsync(
+          'git',
+          ['update-index', '--add', '--cacheinfo', `100644,${blobSha},${file.path}`],
+          { cwd: repoPath, env }
+        );
+      }
+    }
+
     const treeRes = await execFileAsync('git', ['write-tree'], { cwd: repoPath, env });
     const treeSha = treeRes.stdout.trim();
 
-    const message = `reposhelf: dehydrated snapshot from ${baseBranch} on ${os.hostname()} (${new Date().toISOString()})`;
+    const message =
+      options.commitMessage ??
+      `reposhelf: dehydrated snapshot from ${baseBranch} on ${os.hostname()} (${new Date().toISOString()})`;
     const commitArgs = ['commit-tree', treeSha];
     if (headSha) {
       commitArgs.push('-p', headSha);
@@ -276,6 +298,18 @@ export async function restoreWipSnapshot(
     // Unborn base repo: check out WIP tree then orphan-reset so files remain staged/untracked
     await execFileAsync('git', ['checkout', '-B', baseBranch, localRestoreRef], { cwd: repoPath });
   }
+
+  // Strip temporary RepoShelf handoff files unless they were actually tracked in baseSha
+  const stripCandidates = ['REPOSHELF_HANDOFF.md', '.reposhelf/handoff.json'];
+  for (const rel of stripCandidates) {
+    const trackedInBase = baseSha
+      ? (await tryExecFile('git', ['cat-file', '-e', `${baseSha}:${rel}`], { cwd: repoPath })).ok
+      : false;
+    if (!trackedInBase) {
+      await fs.rm(path.join(repoPath, rel), { force: true }).catch(() => {});
+    }
+  }
+  await fs.rmdir(path.join(repoPath, '.reposhelf')).catch(() => {});
 
   await tryExecFile('git', ['update-ref', '-d', localRestoreRef], { cwd: repoPath });
 }
