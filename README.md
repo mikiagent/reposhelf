@@ -77,6 +77,21 @@ reposhelf ui
 | `rererepo` / `ghq` | No | No | No | No |
 | **RepoShelf** | **Yes (`dehydrate`)** | **Yes (`shelve`/`wake`)** | **Yes (AES-256-GCM)** | **Yes (`browse`)** |
 
+## Orca Desktop Plugin (`orca-plugin/`)
+
+RepoShelf includes an official Orca v2 `trusted-worker` plugin (`orca-plugin/`) that ties Orca's sidebar projects directly to GitHub:
+
+- **Mac SSD Status Bar:** Live disk usage (`SSD 72% (262 GB free)`) and shelved-project warning count in Orca's bottom status bar.
+- **Orca Projects Tab:** Maps Orca projects to RepoShelf state (`local`, `dehydrated`, `shelved`, `cloud`), highlights missing/shelved folders (`⚠️`), and provides one-click **Dehydrate**, **Shelve**, **Wake**, and **Hide Shelved in Orca** (`project.setHidden`).
+- **GitHub Cloud & Batch Offload:** Browse all local and GitHub repos, star/unstar important repos, preview non-starred batch offloads, and wake cloud repos back into Orca workspaces.
+
+```bash
+npm run build
+orca plugin check ./orca-plugin
+orca plugin dev load ./orca-plugin --approve <fingerprint>
+orca plugin open local.reposhelf
+```
+
 ## License
 
 MIT © 2026 Milan Kinzy

@@ -1,0 +1,91 @@
+export type ProjectState = 'local' | 'dehydrated' | 'shelved' | 'cloud';
+
+export type BatchOffloadScope = 'non-starred' | 'all';
+
+export interface OrcaProjectRow {
+  orcaProjectId: string;
+  orcaHostId: string | null;
+  orcaName: string;
+  orcaPath: string;
+  orcaHidden: boolean;
+  workspaceIds: string[];
+  /** Matched RepoShelf project key/name if found */
+  repoName: string | null;
+  state: ProjectState;
+  starred: boolean;
+  localBytes: number;
+  branch: string | null;
+  dirty: boolean;
+  githubRepo: string | null;
+  /** True when Orca folder is missing on disk or marked shelved (causes red warning triangle in Orca sidebar) */
+  hasWarningTriangle: boolean;
+}
+
+export interface RepoShelfProjectRow {
+  name: string;
+  path: string;
+  state: ProjectState;
+  starred: boolean;
+  localBytes: number;
+  branch: string | null;
+  dirty: boolean;
+  githubRepo: string | null;
+  /** Linked Orca project ID if present in Orca sidebar */
+  orcaProjectId: string | null;
+  orcaHidden: boolean;
+}
+
+export interface StorageSummary {
+  diskTotalBytes: number;
+  diskUsedBytes: number;
+  diskFreeBytes: number;
+  diskUsedPercent: number;
+  totalLocalRepoBytes: number;
+  recoverableBytes: number;
+  localCount: number;
+  dehydratedCount: number;
+  shelvedCount: number;
+  cloudCount: number;
+  warningCount: number;
+  acceleratedBy: 'rust' | 'node';
+  scanDurationMs: number;
+}
+
+export interface SnapshotResponse {
+  storage: StorageSummary;
+  orcaProjects: OrcaProjectRow[];
+  localProjects: RepoShelfProjectRow[];
+  cloudProjects: RepoShelfProjectRow[];
+  autoHideShelved: boolean;
+  uiUrl: string;
+}
+
+export interface ProgressEvent {
+  operation: 'dehydrate' | 'shelve' | 'wake' | 'batch' | 'scan' | 'hide';
+  target: string;
+  message: string;
+  percent?: number;
+  done?: boolean;
+  error?: string;
+}
+
+export interface BatchPlanItem {
+  name: string;
+  path: string;
+  localBytes: number;
+  action: 'shelve' | 'skip';
+  reason?: string;
+  requiresCreateRepo?: boolean;
+}
+
+export interface BatchPlanResponse {
+  scope: BatchOffloadScope;
+  totalBytesToFree: number;
+  items: BatchPlanItem[];
+}
+
+export interface ActionResult {
+  ok: boolean;
+  message: string;
+  snapshot?: SnapshotResponse;
+}

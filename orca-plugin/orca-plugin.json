@@ -1,0 +1,49 @@
+{
+  "manifestVersion": 2,
+  "id": "reposhelf",
+  "name": "RepoShelf",
+  "version": "0.8.0",
+  "description": "Tie Orca projects to GitHub via RepoShelf — offload local repos, wake cloud projects, and track Mac SSD usage.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "reposhelf-panel",
+        "title": "RepoShelf",
+        "icon": "cloud",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "reposhelf-ssd",
+        "text": "RepoShelf",
+        "icon": "cloud",
+        "tooltip": "RepoShelf: Mac SSD usage & GitHub offload",
+        "command": "reposhelf.refresh"
+      }
+    ],
+    "commands": [
+      {
+        "id": "reposhelf.refresh",
+        "title": "RepoShelf: Refresh Projects",
+        "when": "global"
+      },
+      {
+        "id": "reposhelf.hideShelved",
+        "title": "RepoShelf: Hide Shelved Projects",
+        "when": "global"
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" }
+  ]
+}

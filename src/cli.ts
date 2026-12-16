@@ -20,7 +20,7 @@ import { getRustBinaryPath, isRustAccelerated } from './native.js';
 import { startUiServer } from './ui/server.js';
 import { deleteVault, inspectVault, isKeychainBacked, listVaults } from './vault.js';
 
-const VERSION = '0.7.0';
+const VERSION = '0.8.0';
 
 interface ParsedArgs {
   positional: string[];

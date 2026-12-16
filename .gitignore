@@ -5,3 +5,4 @@ dist-test/
 *.tgz
 .reposhelf/
 native/reposhelf-fast/target/
+orca-plugin/.orca/
