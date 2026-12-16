@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { addWorkspaceRoot, getReposhelfHome, loadConfig } from './config.js';
+import { addWorkspaceRoot, getReposhelfHome, loadConfig, toggleStar } from './config.js';
 import {
+  executeBatchShelve,
   executeDehydrate,
   executeShelve,
   executeWake,
+  planBatchShelve,
   planShelve,
   resolveEffectiveRoots,
+  resolveLocalProjectPath,
   scanProjects,
 } from './engine.js';
 import { tryExecFile } from './exec.js';
@@ -16,7 +19,7 @@ import { browseGitHubPath, getGhAuthUser, isGhAvailable } from './github.js';
 import { startUiServer } from './ui/server.js';
 import { deleteVault, inspectVault, isKeychainBacked, listVaults } from './vault.js';
 
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 
 interface ParsedArgs {
   positional: string[];
@@ -70,8 +73,10 @@ ${c('bold', 'COMMANDS')}
   init [dir]                 Add workspace directory to RepoShelf config (default: cwd)
   status | ls                Show local, dehydrated, shelved, and GitHub cloud projects
   dehydrate <target|--all>   Strip rebuildable bloat (node_modules, .venv, target/, etc.)
-  shelve <target>            Safely snapshot WIP + .env vault to GitHub, then free disk
+  shelve <target|--all-unstarred|--all-starred|--all>
+                             Safely snapshot WIP + .env vault to GitHub, then free disk
   wake <target>              Restore a shelved/cloud repo with partial clone + WIP + .env
+  star | unstar <target>     Mark important local branches/folders to keep on disk
   browse <repo> [subpath]    Inspect files on GitHub without cloning
   vault <list|inspect|delete> [repoKey]
                              Manage local AES-256-GCM encrypted .env vaults
@@ -151,8 +156,14 @@ async function cmdStatus(args: ParsedArgs): Promise<void> {
       `${c('yellow', `${summary.totals.shelvedCount} shelved`)} · ` +
       `${c('gray', `${summary.totals.cloudCount} cloud`)}`
   );
+  if (summary.disk) {
+    console.log(
+      `${c('bold', 'System:')}  ${formatBytes(summary.disk.usedBytes)} / ${formatBytes(summary.disk.totalBytes)} used · ` +
+        `${c('green', `${formatBytes(summary.disk.availableBytes)} free`)}`
+    );
+  }
   console.log(
-    `${c('bold', 'Disk:')}    ${formatBytes(summary.totals.totalLocalBytes)} used locally · ` +
+    `${c('bold', 'Projects:')} ${formatBytes(summary.totals.totalLocalBytes)} across local repos · ` +
       `${c('magenta', formatBytes(summary.totals.totalReclaimableBytes))} reclaimable via dehydrate\n`
   );
 }
@@ -206,12 +217,91 @@ async function cmdDehydrate(args: ParsedArgs): Promise<void> {
   }
 }
 
-async function cmdShelve(args: ParsedArgs): Promise<void> {
+async function cmdStar(args: ParsedArgs, forceState: boolean): Promise<void> {
   const target = args.positional[0];
   if (!target) {
-    throw new Error('Specify a project name or path to shelve.');
+    throw new Error(`Usage: reposhelf ${forceState ? 'star' : 'unstar'} <project-or-path>`);
   }
   const rootFlag = typeof args.flags.root === 'string' ? [args.flags.root] : undefined;
+  let key = target;
+  try {
+    key = await resolveLocalProjectPath(target, rootFlag);
+  } catch {
+    // Allow starring by repoKey directly
+  }
+  const res = await toggleStar(key, forceState);
+  console.log(
+    res.starred
+      ? c('yellow', `★ Starred ${key} (protected from --all-unstarred batch offload)`)
+      : c('dim', `☆ Unstarred ${key}`)
+  );
+}
+
+async function cmdShelve(args: ParsedArgs): Promise<void> {
+  const target = args.positional[0];
+  const rootFlag = typeof args.flags.root === 'string' ? [args.flags.root] : undefined;
+  const batchScope = args.flags['all-unstarred']
+    ? 'unstarred'
+    : args.flags['all-starred']
+      ? 'starred'
+      : args.flags.all
+        ? 'all'
+        : null;
+
+  if (batchScope) {
+    const dryRun = Boolean(args.flags['dry-run']);
+    const createRepo = Boolean(args.flags['create-repo']);
+    const force = Boolean(args.flags.force);
+    const note = typeof args.flags.note === 'string' ? args.flags.note : undefined;
+
+    if (dryRun) {
+      const plan = await planBatchShelve({ scope: batchScope, roots: rootFlag, createRepo, force });
+      if (args.flags.json) {
+        console.log(JSON.stringify(plan, null, 2));
+        return;
+      }
+      console.log(
+        `\n${c('bold', `Batch Shelve Plan (${batchScope}):`)} ${plan.readyCount} ready · ${plan.blockedCount} blocked · ${formatBytes(plan.totalFreeableBytes)} freeable\n`
+      );
+      for (const item of plan.items) {
+        const badge = item.plan.canProceed ? c('green', 'READY  ') : c('red', 'BLOCKED');
+        console.log(`  ${badge}  ${item.name} (${item.branch}) — ${formatBytes(item.sizeBytes)}`);
+        if (!item.plan.canProceed) {
+          console.log(c('dim', `            ${item.plan.blockers[0] ?? ''}`));
+        }
+      }
+      return;
+    }
+
+    const res = await executeBatchShelve({
+      scope: batchScope,
+      roots: rootFlag,
+      createRepo,
+      force,
+      note,
+    });
+    if (args.flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    console.log(
+      c(
+        'green',
+        `✓ Batch shelved ${res.succeeded.length} repo(s) — freed ${formatBytes(res.totalFreedBytes)}`
+      )
+    );
+    if (res.skipped.length > 0) {
+      console.log(c('yellow', `  Safely skipped ${res.skipped.length} blocked repo(s)`));
+    }
+    if (res.failed.length > 0) {
+      console.log(c('red', `  Failed ${res.failed.length} repo(s)`));
+    }
+    return;
+  }
+
+  if (!target) {
+    throw new Error('Specify a project name/path or pass --all-unstarred / --all-starred / --all.');
+  }
   const opts = {
     dryRun: Boolean(args.flags['dry-run']),
     force: Boolean(args.flags.force),
@@ -466,6 +556,12 @@ async function main(): Promise<void> {
       break;
     case 'wake':
       await cmdWake(subArgs);
+      break;
+    case 'star':
+      await cmdStar(subArgs, true);
+      break;
+    case 'unstar':
+      await cmdStar(subArgs, false);
       break;
     case 'browse':
       await cmdBrowse(subArgs);

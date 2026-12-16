@@ -69,6 +69,13 @@ export interface GitInspection {
   isDirty: boolean;
 }
 
+export interface SystemDiskInfo {
+  totalBytes: number;
+  usedBytes: number;
+  availableBytes: number;
+  mountPath: string;
+}
+
 export interface ProjectInfo {
   id: string;
   name: string;
@@ -77,6 +84,7 @@ export interface ProjectInfo {
   isGitRepo: boolean;
   isWorktree: boolean;
   mainWorktreePath: string | null;
+  starred: boolean;
   localPath: string | null;
   githubRepo: string | null;
   remoteUrl: string | null;
@@ -106,6 +114,7 @@ export interface ScanSummary {
     worktreeCount: number;
   };
   roots: string[];
+  disk: SystemDiskInfo | null;
   ghAvailable: boolean;
   ghUser: string | null;
 }
@@ -226,6 +235,37 @@ export interface ReposhelfConfig {
   extraVaultPatterns: string[];
   maxFileSizeMb: number;
   defaultStub: boolean;
+  starred: string[];
+}
+
+export type BatchOffloadScope = 'unstarred' | 'starred' | 'all';
+
+export interface BatchShelvePlanItem {
+  name: string;
+  branch: string;
+  localPath: string;
+  repoKey: string;
+  isStarred: boolean;
+  isWorktree: boolean;
+  sizeBytes: number;
+  plan: ShelvePlan;
+}
+
+export interface BatchShelvePlan {
+  scope: BatchOffloadScope;
+  totalCount: number;
+  readyCount: number;
+  blockedCount: number;
+  totalFreeableBytes: number;
+  items: BatchShelvePlanItem[];
+}
+
+export interface BatchShelveResult {
+  scope: BatchOffloadScope;
+  succeeded: Array<{ name: string; localPath: string; freedBytes: number; wipRef: string | null }>;
+  skipped: Array<{ name: string; localPath: string; blockers: string[] }>;
+  failed: Array<{ name: string; localPath: string; error: string }>;
+  totalFreedBytes: number;
 }
 
 export interface RegistryEntry {

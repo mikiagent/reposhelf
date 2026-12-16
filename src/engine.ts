@@ -9,14 +9,17 @@ import {
   findRebuildableArtifacts,
   findUntrackedVaultCandidates,
   getDirectorySize,
+  getSystemDiskInfo,
   REBUILDABLE_DIR_NAMES,
 } from './artifacts.js';
 import {
   discoverDefaultRoots,
+  isProjectStarred,
   isStubDirectory,
   loadConfig,
   loadRegistry,
   makeRepoKey,
+  normalizeStarKey,
   readStubManifest,
   type RootSpec,
   STUB_FILE_NAME,
@@ -54,6 +57,10 @@ import {
   renderHandoffMarkdown,
 } from './handoff.js';
 import type {
+  BatchOffloadScope,
+  BatchShelvePlan,
+  BatchShelvePlanItem,
+  BatchShelveResult,
   DehydratePlan,
   DehydrateResult,
   IgnoredFileEntry,
@@ -262,6 +269,7 @@ export async function scanProjects(options: {
         isGitRepo: true,
         isWorktree: Boolean(stub.isWorktree),
         mainWorktreePath: stub.mainWorktreePath ?? null,
+        starred: false,
         localPath: fullPath,
         githubRepo: stub.githubRepo ?? null,
         remoteUrl: stub.remoteUrl,
@@ -300,6 +308,7 @@ export async function scanProjects(options: {
         isGitRepo: false,
         isWorktree: false,
         mainWorktreePath: null,
+        starred: false,
         localPath: fullPath,
         githubRepo: null,
         remoteUrl: null,
@@ -348,6 +357,7 @@ export async function scanProjects(options: {
       isGitRepo: true,
       isWorktree: git.isWorktree,
       mainWorktreePath: git.mainWorktreePath,
+      starred: false,
       localPath: fullPath,
       githubRepo: git.githubRepo,
       remoteUrl: git.remoteUrl,
@@ -394,6 +404,7 @@ export async function scanProjects(options: {
       isGitRepo: true,
       isWorktree: Boolean(reg.isWorktree),
       mainWorktreePath: reg.mainWorktreePath ?? null,
+      starred: false,
       localPath: reg.localPath,
       githubRepo: reg.githubRepo,
       remoteUrl: reg.remoteUrl,
@@ -450,6 +461,7 @@ export async function scanProjects(options: {
           isGitRepo: true,
           isWorktree: false,
           mainWorktreePath: null,
+          starred: false,
           localPath: null,
           githubRepo: r.nameWithOwner,
           remoteUrl: `${r.url}.git`,
@@ -470,6 +482,11 @@ export async function scanProjects(options: {
     }
   }
 
+  const starredSet = new Set(config.starred.map(normalizeStarKey));
+  for (const p of projects) {
+    p.starred = isProjectStarred(starredSet, p);
+  }
+
   const sortMode = options.sort ?? 'size';
   projects.sort((a, b) => {
     if (sortMode === 'name') return a.name.localeCompare(b.name);
@@ -479,6 +496,8 @@ export async function scanProjects(options: {
     if (b.sizeBytes !== a.sizeBytes) return b.sizeBytes - a.sizeBytes;
     return a.name.localeCompare(b.name);
   });
+
+  const disk = await getSystemDiskInfo(rootSpecs[0]?.dir);
 
   const totals = {
     totalLocalBytes: projects.reduce((acc, p) => acc + p.sizeBytes, 0),
@@ -494,6 +513,7 @@ export async function scanProjects(options: {
     projects,
     totals,
     roots: rootSpecs.map((s) => s.dir),
+    disk,
     ghAvailable,
     ghUser,
   };
@@ -1106,4 +1126,146 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
 
 export async function getVaultForProject(repoKey: string): Promise<VaultSummary | null> {
   return inspectVault(repoKey);
+}
+
+export async function planBatchShelve(options: {
+  scope: BatchOffloadScope;
+  roots?: string[];
+  createRepo?: boolean;
+  force?: boolean;
+  includeNonGit?: boolean;
+}): Promise<BatchShelvePlan> {
+  const scan = await scanProjects({
+    roots: options.roots,
+    includeCloud: false,
+    includeNonGit: options.includeNonGit,
+  });
+
+  const matching = scan.projects.filter((p) => {
+    if (!p.localPath) return false;
+    if (p.state !== 'active' && p.state !== 'dehydrated') return false;
+    if (options.scope === 'unstarred') return !p.starred;
+    if (options.scope === 'starred') return p.starred;
+    return true;
+  });
+
+  const items = await mapWithConcurrency(matching, 6, async (p): Promise<BatchShelvePlanItem> => {
+    const plan = await planShelve(p.localPath!, {
+      createRepo: options.createRepo,
+      force: options.force,
+      roots: options.roots,
+    });
+    return {
+      name: p.name,
+      branch: plan.branch,
+      localPath: p.localPath!,
+      repoKey: p.repoKey,
+      isStarred: p.starred,
+      isWorktree: p.isWorktree,
+      sizeBytes: p.sizeBytes,
+      plan,
+    };
+  });
+
+  const readyItems = items.filter((i) => i.plan.canProceed);
+  return {
+    scope: options.scope,
+    totalCount: items.length,
+    readyCount: readyItems.length,
+    blockedCount: items.length - readyItems.length,
+    totalFreeableBytes: readyItems.reduce((acc, i) => acc + i.sizeBytes, 0),
+    items,
+  };
+}
+
+export async function executeBatchShelve(options: {
+  scope: BatchOffloadScope;
+  targets?: string[];
+  roots?: string[];
+  createRepo?: boolean;
+  force?: boolean;
+  note?: string;
+  includeNonGit?: boolean;
+}): Promise<BatchShelveResult> {
+  const batchPlan = await planBatchShelve(options);
+  const targetSet = options.targets
+    ? new Set(options.targets.map((t) => path.resolve(t)))
+    : null;
+
+  const succeeded: BatchShelveResult['succeeded'] = [];
+  const skipped: BatchShelveResult['skipped'] = [];
+  const failed: BatchShelveResult['failed'] = [];
+  let totalFreedBytes = 0;
+
+  for (const item of batchPlan.items) {
+    if (targetSet && !targetSet.has(path.resolve(item.localPath))) {
+      continue;
+    }
+    if (!item.plan.canProceed) {
+      skipped.push({
+        name: item.name,
+        localPath: item.localPath,
+        blockers: item.plan.blockers,
+      });
+      continue;
+    }
+    try {
+      const res = await executeShelve(item.localPath, {
+        createRepo: options.createRepo,
+        force: options.force,
+        note: options.note,
+        roots: options.roots,
+      });
+      succeeded.push({
+        name: item.name,
+        localPath: item.localPath,
+        freedBytes: res.freedBytes,
+        wipRef: res.wipRef,
+      });
+      totalFreedBytes += res.freedBytes;
+    } catch (err) {
+      failed.push({
+        name: item.name,
+        localPath: item.localPath,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  return {
+    scope: options.scope,
+    succeeded,
+    skipped,
+    failed,
+    totalFreedBytes,
+  };
+}
+
+export async function executeDehydrateAll(options: {
+  dryRun?: boolean;
+  roots?: string[];
+} = {}): Promise<{
+  count: number;
+  totalReclaimedBytes: number;
+  results: DehydrateResult[];
+}> {
+  const scan = await scanProjects({ roots: options.roots, includeCloud: false });
+  const candidates = scan.projects.filter(
+    (p) => p.localPath && p.state !== 'shelved' && p.reclaimableBytes > 0
+  );
+  const results: DehydrateResult[] = [];
+  let totalReclaimedBytes = 0;
+  for (const p of candidates) {
+    const res = await executeDehydrate(p.localPath!, {
+      dryRun: options.dryRun,
+      roots: options.roots,
+    });
+    results.push(res);
+    totalReclaimedBytes += res.reclaimedBytes;
+  }
+  return {
+    count: results.length,
+    totalReclaimedBytes,
+    results,
+  };
 }

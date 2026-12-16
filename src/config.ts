@@ -45,6 +45,7 @@ export function defaultConfig(): ReposhelfConfig {
     extraVaultPatterns: [],
     maxFileSizeMb: 95,
     defaultStub: true,
+    starred: [],
   };
 }
 
@@ -61,6 +62,7 @@ export async function loadConfig(): Promise<ReposhelfConfig> {
         ? parsed.maxFileSizeMb
         : 95,
       defaultStub: typeof parsed.defaultStub === 'boolean' ? parsed.defaultStub : true,
+      starred: Array.isArray(parsed.starred) ? parsed.starred.map(String) : [],
     };
   } catch {
     return defaultConfig();
@@ -76,8 +78,45 @@ export async function saveConfig(config: ReposhelfConfig): Promise<void> {
     extraVaultPatterns: Array.from(new Set(config.extraVaultPatterns)),
     maxFileSizeMb: config.maxFileSizeMb,
     defaultStub: config.defaultStub,
+    starred: Array.from(new Set(config.starred ?? [])),
   };
   await atomicWriteJson(getConfigPath(), clean);
+}
+
+export function normalizeStarKey(key: string): string {
+  const trimmed = key.trim();
+  if (trimmed.startsWith('/')) {
+    return path.resolve(trimmed);
+  }
+  return trimmed;
+}
+
+export async function toggleStar(
+  key: string,
+  forceState?: boolean
+): Promise<{ starred: boolean; allStarred: string[] }> {
+  const norm = normalizeStarKey(key);
+  const config = await loadConfig();
+  const set = new Set(config.starred.map(normalizeStarKey));
+  const nextState = forceState !== undefined ? forceState : !set.has(norm);
+  if (nextState) {
+    set.add(norm);
+  } else {
+    set.delete(norm);
+  }
+  config.starred = Array.from(set);
+  await saveConfig(config);
+  return { starred: nextState, allStarred: config.starred };
+}
+
+export function isProjectStarred(
+  starredKeys: Set<string>,
+  project: { localPath: string | null; repoKey: string }
+): boolean {
+  if (project.localPath && starredKeys.has(path.resolve(project.localPath))) {
+    return true;
+  }
+  return starredKeys.has(project.repoKey);
 }
 
 export async function addWorkspaceRoot(dir: string): Promise<ReposhelfConfig> {

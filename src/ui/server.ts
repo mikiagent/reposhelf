@@ -1,14 +1,18 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { URL } from 'node:url';
-import { addWorkspaceRoot } from '../config.js';
+import { addWorkspaceRoot, toggleStar } from '../config.js';
 import {
+  executeBatchShelve,
   executeDehydrate,
+  executeDehydrateAll,
   executeShelve,
   executeWake,
+  planBatchShelve,
   planShelve,
   scanProjects,
 } from '../engine.js';
+import type { BatchOffloadScope } from '../types.js';
 import { browseGitHubPath } from '../github.js';
 import { listVaults } from '../vault.js';
 import { renderDashboardHtml } from './html.js';
@@ -123,6 +127,59 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
         }
 
         const body = await readJsonBody(req);
+
+        if (url.pathname === '/api/star') {
+          const key = String(body.key ?? '').trim();
+          if (!key) {
+            sendJson(res, 400, { error: 'Missing key' });
+            return;
+          }
+          const forceState = typeof body.starred === 'boolean' ? body.starred : undefined;
+          const result = await toggleStar(key, forceState);
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (url.pathname === '/api/dehydrate/all') {
+          const result = await executeDehydrateAll({
+            dryRun: Boolean(body.dryRun),
+            roots: activeRoots,
+          });
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (url.pathname === '/api/shelve/batch/plan') {
+          const rawScope = String(body.scope ?? 'unstarred');
+          const scope: BatchOffloadScope =
+            rawScope === 'starred' || rawScope === 'all' ? rawScope : 'unstarred';
+          const result = await planBatchShelve({
+            scope,
+            createRepo: Boolean(body.createRepo),
+            force: Boolean(body.force),
+            roots: activeRoots,
+          });
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (url.pathname === '/api/shelve/batch') {
+          const rawScope = String(body.scope ?? 'unstarred');
+          const scope: BatchOffloadScope =
+            rawScope === 'starred' || rawScope === 'all' ? rawScope : 'unstarred';
+          const targets = Array.isArray(body.targets) ? body.targets.map(String) : undefined;
+          const note = typeof body.note === 'string' && body.note.trim() ? body.note.trim() : undefined;
+          const result = await executeBatchShelve({
+            scope,
+            targets,
+            createRepo: Boolean(body.createRepo),
+            force: Boolean(body.force),
+            note,
+            roots: activeRoots,
+          });
+          sendJson(res, 200, result);
+          return;
+        }
 
         if (url.pathname === '/api/roots') {
           const dir = String(body.dir ?? '').trim();

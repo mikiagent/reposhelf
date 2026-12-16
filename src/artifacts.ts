@@ -1,7 +1,13 @@
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { tryExecFile } from './exec.js';
-import type { ArtifactEntry, IgnoredFileEntry, OversizedFileEntry } from './types.js';
+import type {
+  ArtifactEntry,
+  IgnoredFileEntry,
+  OversizedFileEntry,
+  SystemDiskInfo,
+} from './types.js';
 
 export const REBUILDABLE_DIR_NAMES = new Set([
   'node_modules',
@@ -354,5 +360,44 @@ export async function detectInstallCommand(
       // continue
     }
   }
+  return null;
+}
+
+export async function getSystemDiskInfo(samplePath?: string): Promise<SystemDiskInfo | null> {
+  const target = samplePath ?? os.homedir();
+  try {
+    const stat = await fs.statfs(target);
+    const totalBytes = Number(stat.blocks) * Number(stat.bsize);
+    const availableBytes = Number(stat.bavail) * Number(stat.bsize);
+    const usedBytes = Math.max(0, totalBytes - availableBytes);
+    if (totalBytes > 0) {
+      return { totalBytes, usedBytes, availableBytes, mountPath: target };
+    }
+  } catch {
+    // Fallback below
+  }
+
+  if (process.platform !== 'win32') {
+    const df = await tryExecFile('df', ['-k', target]);
+    if (df.ok) {
+      const lines = df.stdout.trim().split('\n');
+      const cols = lines[lines.length - 1]?.trim().split(/\s+/);
+      if (cols && cols.length >= 4) {
+        const totalKb = Number.parseInt(cols[1], 10);
+        const availKb = Number.parseInt(cols[3], 10);
+        if (Number.isFinite(totalKb) && Number.isFinite(availKb) && totalKb > 0) {
+          const totalBytes = totalKb * 1024;
+          const availableBytes = availKb * 1024;
+          return {
+            totalBytes,
+            usedBytes: Math.max(0, totalBytes - availableBytes),
+            availableBytes,
+            mountPath: target,
+          };
+        }
+      }
+    }
+  }
+
   return null;
 }

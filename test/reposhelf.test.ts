@@ -3,7 +3,15 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
-import { executeDehydrate, executeShelve, executeWake, scanProjects } from '../src/engine.js';
+import { toggleStar } from '../src/config.js';
+import {
+  executeBatchShelve,
+  executeDehydrate,
+  executeShelve,
+  executeWake,
+  planBatchShelve,
+  scanProjects,
+} from '../src/engine.js';
 import { execFileAsync } from '../src/exec.js';
 import { startUiServer } from '../src/ui/server.js';
 import { inspectVault, packAndVerifyVault, restoreVault } from '../src/vault.js';
@@ -396,4 +404,100 @@ test('9. AI agent handoff docs (REPOSHELF_HANDOFF.md + .reposhelf/handoff.json) 
   await assert.rejects(() => fs.stat(path.join(repoDir, '.reposhelf', 'handoff.json')));
   const restoredStatus = await git(repoDir, ['status', '--porcelain=v1', '-uall']);
   assert.equal(restoredStatus, expectedStatus);
+});
+
+test('10. starring, system disk stats, batch offload (all-unstarred), and UI star/batch endpoints', async () => {
+  const batchRoot = path.join(tempRoot, 'batch-root');
+  await fs.mkdir(batchRoot, { recursive: true });
+
+  const bareKeep = path.join(tempRoot, 'star-keep.bare.git');
+  const bareOffload = path.join(tempRoot, 'star-offload.bare.git');
+  const dirKeep = path.join(batchRoot, 'star-keep');
+  const dirOffload = path.join(batchRoot, 'star-offload');
+
+  for (const [bare, dir] of [
+    [bareKeep, dirKeep],
+    [bareOffload, dirOffload],
+  ]) {
+    await fs.mkdir(bare, { recursive: true });
+    await execFileAsync('git', ['init', '--bare', bare]);
+    await execFileAsync('git', ['clone', bare, dir]);
+    await git(dir, ['config', 'user.name', 'Test User']);
+    await git(dir, ['config', 'user.email', 'test@example.com']);
+    await git(dir, ['checkout', '-b', 'main']);
+    await fs.writeFile(path.join(dir, 'app.ts'), 'export const v = 1;\n');
+    await git(dir, ['add', '.']);
+    await git(dir, ['commit', '-m', 'init']);
+    await git(dir, ['push', '-u', 'origin', 'main']);
+    await fs.writeFile(path.join(dir, 'app.ts'), 'export const v = 2;\n');
+  }
+
+  // Star dirKeep
+  await toggleStar(dirKeep, true);
+
+  const scan = await scanProjects({ roots: [batchRoot], includeCloud: false });
+  assert.ok(scan.disk && scan.disk.totalBytes > 0);
+  const keepProj = scan.projects.find((p) => p.localPath === dirKeep);
+  const offloadProj = scan.projects.find((p) => p.localPath === dirOffload);
+  assert.equal(keepProj?.starred, true);
+  assert.equal(offloadProj?.starred, false);
+
+  // Batch plan for unstarred should only include star-offload
+  const plan = await planBatchShelve({ scope: 'unstarred', roots: [batchRoot] });
+  assert.equal(plan.totalCount, 1);
+  assert.equal(plan.readyCount, 1);
+  assert.equal(plan.items[0].name, 'star-offload');
+
+  // Verify HTTP UI /api/star and /api/shelve/batch/plan
+  const server = await startUiServer({ port: 0, roots: [batchRoot], includeCloud: false });
+  try {
+    const batchApi = await fetch(`${server.url}/api/shelve/batch/plan`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Reposhelf-Token': server.sessionToken,
+      },
+      body: JSON.stringify({ scope: 'unstarred' }),
+    });
+    assert.equal(batchApi.status, 200);
+    const batchJson = (await batchApi.json()) as { readyCount: number };
+    assert.equal(batchJson.readyCount, 1);
+
+    const starApi = await fetch(`${server.url}/api/star`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Reposhelf-Token': server.sessionToken,
+      },
+      body: JSON.stringify({ key: dirKeep, starred: true }),
+    });
+    assert.equal(starApi.status, 200);
+  } finally {
+    await server.close();
+  }
+
+  // Execute batch shelve for unstarred with handoff note
+  const batchRes = await executeBatchShelve({
+    scope: 'unstarred',
+    roots: [batchRoot],
+    note: 'Agent batch handoff',
+  });
+  assert.equal(batchRes.succeeded.length, 1);
+  assert.equal(batchRes.succeeded[0].name, 'star-offload');
+  assert.ok(batchRes.succeeded[0].wipRef?.startsWith('refs/heads/dehydrated/'));
+
+  // star-keep must still be active and untouched locally
+  assert.equal(await fs.readFile(path.join(dirKeep, 'app.ts'), 'utf8'), 'export const v = 2;\n');
+  // star-offload must be stubbed
+  assert.ok(await fs.stat(path.join(dirOffload, '.reposhelf.json')));
+  await assert.rejects(() => fs.stat(path.join(dirOffload, 'app.ts')));
+
+  // Verify REPOSHELF_HANDOFF.md on bareOffload contains the batch note
+  const md = await execFileAsync('git', [
+    '--git-dir',
+    bareOffload,
+    'show',
+    `${batchRes.succeeded[0].wipRef}:REPOSHELF_HANDOFF.md`,
+  ]);
+  assert.ok(md.stdout.includes('Agent batch handoff'));
 });

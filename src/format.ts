@@ -105,8 +105,9 @@ export function renderProjectTable(projects: ProjectInfo[]): string {
     if (p.hasVault) statusParts.push(`vault:${p.vaultFileCount}`);
     const statusText = statusParts.join(' · ') || '—';
 
+    const displayName = p.starred ? `★ ${p.name}` : p.name;
     const row = [
-      padRight(p.name, 26),
+      padRight(displayName, 26),
       formatStateBadge(p.state),
       padLeft(localStr, 9),
       p.reclaimableBytes > 0 ? c('magenta', padLeft(bloatStr, 9)) : padLeft(bloatStr, 9),

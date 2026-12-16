@@ -5,7 +5,7 @@ export function renderDashboardHtml(sessionToken: string): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>RepoShelf — GitHub Smart Sync</title>
+  <title>RepoShelf — System Storage & GitHub Smart Sync</title>
   <style>
     :root {
       --bg: #0b0d12;
@@ -30,9 +30,9 @@ export function renderDashboardHtml(sessionToken: string): string {
       line-height: 1.45;
     }
     .container {
-      max-width: 1160px;
+      max-width: 1200px;
       margin: 0 auto;
-      padding: 28px 24px 64px;
+      padding: 24px 24px 64px;
     }
     header {
       display: flex;
@@ -40,7 +40,7 @@ export function renderDashboardHtml(sessionToken: string): string {
       align-items: center;
       gap: 16px;
       flex-wrap: wrap;
-      margin-bottom: 20px;
+      margin-bottom: 18px;
     }
     .brand h1 {
       margin: 0;
@@ -68,17 +68,197 @@ export function renderDashboardHtml(sessionToken: string): string {
     .banner.show { display: flex; }
     .banner.error { border-color: rgba(248, 113, 113, 0.5); color: var(--red); }
     .banner.ok { border-color: rgba(61, 214, 140, 0.45); color: var(--green); }
+
+    /* Storage Pie Hero */
+    .pie-hero {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      margin-bottom: 20px;
+      display: grid;
+      grid-template-columns: 320px 1fr;
+      gap: 24px;
+      align-items: center;
+    }
+    @media (max-width: 860px) {
+      .pie-hero { grid-template-columns: 1fr; }
+    }
+    .pie-left {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+    }
+    .pie-mode-toggle {
+      display: inline-flex;
+      background: #0c0f17;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 3px;
+      gap: 3px;
+    }
+    .pie-mode-btn {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      padding: 5px 11px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .pie-mode-btn.active {
+      background: #1d263b;
+      color: var(--text);
+    }
+    .pie-wrap {
+      position: relative;
+      width: 280px;
+      height: 280px;
+    }
+    .pie-wrap svg {
+      width: 100%;
+      height: 100%;
+      overflow: visible;
+    }
+    .pie-slice {
+      cursor: pointer;
+      transition: transform 0.16s ease, opacity 0.16s ease;
+      transform-origin: 140px 140px;
+    }
+    .pie-slice:hover, .pie-slice.selected {
+      transform: scale(1.035);
+    }
+    .pie-center {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      pointer-events: none;
+      padding: 46px;
+    }
+    .pie-center-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      max-width: 150px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .pie-center-value {
+      font-size: 22px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      margin: 2px 0;
+    }
+    .pie-center-sub {
+      font-size: 11px;
+      color: var(--muted);
+      max-width: 155px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .pie-right {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      min-width: 0;
+    }
+    .pie-header-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .pie-header-row h2 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+    }
+    .pie-cta-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .legend-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      gap: 6px 12px;
+      max-height: 220px;
+      overflow-y: auto;
+      padding-right: 4px;
+    }
+    .legend-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: #0e121b;
+      cursor: pointer;
+      font-size: 12px;
+      min-width: 0;
+    }
+    .legend-item:hover, .legend-item.selected {
+      background: var(--panel-hover);
+      border-color: var(--border);
+    }
+    .legend-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+    }
+    .swatch {
+      width: 10px;
+      height: 10px;
+      border-radius: 3px;
+      flex-shrink: 0;
+    }
+    .legend-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 500;
+    }
+    .legend-branch {
+      color: var(--muted);
+      font-size: 11px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .legend-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+      font-variant-numeric: tabular-nums;
+      color: var(--muted);
+    }
+
     .stats-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
       gap: 12px;
-      margin-bottom: 22px;
+      margin-bottom: 18px;
     }
     .stat-card {
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 14px 16px;
+      padding: 12px 14px;
     }
     .stat-label {
       font-size: 11px;
@@ -87,8 +267,8 @@ export function renderDashboardHtml(sessionToken: string): string {
       color: var(--muted);
     }
     .stat-value {
-      margin-top: 6px;
-      font-size: 22px;
+      margin-top: 5px;
+      font-size: 20px;
       font-weight: 700;
       font-variant-numeric: tabular-nums;
     }
@@ -98,7 +278,7 @@ export function renderDashboardHtml(sessionToken: string): string {
       align-items: center;
       gap: 12px;
       flex-wrap: wrap;
-      margin-bottom: 16px;
+      margin-bottom: 14px;
     }
     .tabs {
       display: flex;
@@ -137,13 +317,26 @@ export function renderDashboardHtml(sessionToken: string): string {
       background: #2563eb;
     }
     button.warn {
-      border-color: rgba(245, 185, 66, 0.4);
+      border-color: rgba(245, 185, 66, 0.45);
+      color: var(--yellow);
+    }
+    .star-btn {
+      background: transparent;
+      border: none;
+      padding: 2px 5px;
+      font-size: 15px;
+      line-height: 1;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .star-btn.starred {
       color: var(--yellow);
     }
     .controls {
       display: flex;
       gap: 8px;
       align-items: center;
+      flex-wrap: wrap;
     }
     input[type="search"], input[type="text"], select {
       background: var(--panel);
@@ -157,6 +350,19 @@ export function renderDashboardHtml(sessionToken: string): string {
     input[type="search"]:focus, input[type="text"]:focus, select:focus {
       border-color: var(--accent);
     }
+    .slice-chip {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      background: rgba(110, 168, 254, 0.15);
+      border: 1px solid rgba(110, 168, 254, 0.4);
+      color: var(--accent);
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 12px;
+      margin-bottom: 12px;
+    }
+    .slice-chip.show { display: inline-flex; }
     .project-list {
       display: flex;
       flex-direction: column;
@@ -166,7 +372,7 @@ export function renderDashboardHtml(sessionToken: string): string {
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 14px 16px;
+      padding: 13px 16px;
       display: grid;
       grid-template-columns: minmax(260px, 1fr) 120px 130px 260px;
       gap: 14px;
@@ -253,9 +459,9 @@ export function renderDashboardHtml(sessionToken: string): string {
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 12px;
-      max-width: 680px;
+      max-width: 740px;
       width: 100%;
-      max-height: 85vh;
+      max-height: 88vh;
       overflow: auto;
       padding: 20px;
     }
@@ -264,9 +470,29 @@ export function renderDashboardHtml(sessionToken: string): string {
       display: flex;
       align-items: center;
       gap: 8px;
-      margin: 10px 0;
+      margin: 8px 0;
       font-size: 13px;
     }
+    .batch-list {
+      max-height: 240px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #0c0f17;
+      margin: 10px 0;
+    }
+    .batch-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 10px;
+      border-bottom: 1px solid #181e2c;
+      font-size: 12px;
+    }
+    .batch-item:last-child { border-bottom: none; }
+    .batch-status-ready { color: var(--green); font-weight: 600; }
+    .batch-status-blocked { color: var(--red); font-weight: 600; }
     pre {
       background: #080a0f;
       border: 1px solid var(--border);
@@ -305,9 +531,36 @@ export function renderDashboardHtml(sessionToken: string): string {
       <button id="bannerClose" style="padding:3px 8px;font-size:12px;">Dismiss</button>
     </div>
 
+    <section class="pie-hero">
+      <div class="pie-left">
+        <div class="pie-mode-toggle">
+          <button class="pie-mode-btn active" id="modeWholeBtn">Whole Disk</button>
+          <button class="pie-mode-btn" id="modeLocalBtn">Local Branches</button>
+        </div>
+        <div class="pie-wrap">
+          <svg id="pieSvg" viewBox="0 0 280 280" aria-label="Storage distribution pie chart"></svg>
+          <div class="pie-center">
+            <div class="pie-center-label" id="pieCenterLabel">System Storage</div>
+            <div class="pie-center-value" id="pieCenterValue">—</div>
+            <div class="pie-center-sub" id="pieCenterSub">Loading...</div>
+          </div>
+        </div>
+      </div>
+      <div class="pie-right">
+        <div class="pie-header-row">
+          <h2 id="legendTitle">Disk Slices by Local Branch</h2>
+          <div class="pie-cta-row">
+            <button id="dehydrateAllBtn">Dehydrate All Bloat</button>
+            <button class="warn" id="batchOffloadBtn">Batch Offload to GitHub</button>
+          </div>
+        </div>
+        <div class="legend-list" id="pieLegend"></div>
+      </div>
+    </section>
+
     <section class="stats-grid">
       <div class="stat-card">
-        <div class="stat-label">Local Disk Used</div>
+        <div class="stat-label">Local Branches Used</div>
         <div class="stat-value" id="statLocal">—</div>
       </div>
       <div class="stat-card">
@@ -327,6 +580,7 @@ export function renderDashboardHtml(sessionToken: string): string {
     <div class="toolbar">
       <div class="tabs" id="filterTabs">
         <button class="tab active" data-filter="all">All</button>
+        <button class="tab" data-filter="starred">★ Starred</button>
         <button class="tab" data-filter="active">Active</button>
         <button class="tab" data-filter="worktrees">Worktrees</button>
         <button class="tab" data-filter="dehydrated">Dehydrated</button>
@@ -334,13 +588,18 @@ export function renderDashboardHtml(sessionToken: string): string {
         <button class="tab" data-filter="cloud">Cloud</button>
       </div>
       <div class="controls">
-        <input type="search" id="searchInput" placeholder="Filter projects..." />
+        <input type="search" id="searchInput" placeholder="Filter projects or branches..." />
         <select id="sortSelect">
           <option value="size">Sort: Size</option>
           <option value="name">Sort: Name</option>
           <option value="recent">Sort: Recent</option>
         </select>
       </div>
+    </div>
+
+    <div class="slice-chip" id="sliceChip">
+      <span id="sliceChipText"></span>
+      <button id="sliceChipClear" style="padding:1px 6px;font-size:11px;border-radius:999px;">✕</button>
     </div>
 
     <div class="project-list" id="projectList"></div>
@@ -356,7 +615,21 @@ export function renderDashboardHtml(sessionToken: string): string {
 
   <script>
     const TOKEN = ${escapedToken};
-    let state = { data: null, filter: 'all', search: '', sort: 'size' };
+    const PALETTE = [
+      '#6ea8fe', '#3dd68c', '#f5b942', '#d982f8',
+      '#38bdf8', '#fb7185', '#a78bfa', '#34d399',
+      '#f97316', '#22d3ee', '#f472b6', '#84cc16'
+    ];
+    let state = {
+      data: null,
+      filter: 'all',
+      search: '',
+      sort: 'size',
+      pieMode: 'whole',
+      selectedSliceId: null,
+      selectedSlicePaths: null,
+      hoveredSlice: null
+    };
 
     function fmtBytes(bytes) {
       if (!bytes || bytes <= 0) return '0 B';
@@ -421,6 +694,383 @@ export function renderDashboardHtml(sessionToken: string): string {
 
     function closeModal() {
       document.getElementById('modalBackdrop').classList.remove('open');
+    }
+
+    function polarToCartesian(cx, cy, r, angleDeg) {
+      const rad = (angleDeg - 90) * Math.PI / 180;
+      return { x: cx + r * Math.cos(rad), y: cy + r * Math.sin(rad) };
+    }
+
+    function describeArc(cx, cy, rOuter, rInner, startAngle, endAngle) {
+      const sweep = Math.min(endAngle - startAngle, 359.999);
+      const end = startAngle + sweep;
+      const largeArc = sweep > 180 ? 1 : 0;
+      const p1 = polarToCartesian(cx, cy, rOuter, startAngle);
+      const p2 = polarToCartesian(cx, cy, rOuter, end);
+      const p3 = polarToCartesian(cx, cy, rInner, end);
+      const p4 = polarToCartesian(cx, cy, rInner, startAngle);
+      return [
+        'M', p1.x.toFixed(2), p1.y.toFixed(2),
+        'A', rOuter, rOuter, 0, largeArc, 1, p2.x.toFixed(2), p2.y.toFixed(2),
+        'L', p3.x.toFixed(2), p3.y.toFixed(2),
+        'A', rInner, rInner, 0, largeArc, 0, p4.x.toFixed(2), p4.y.toFixed(2),
+        'Z'
+      ].join(' ');
+    }
+
+    function buildPieSlices() {
+      const d = state.data;
+      if (!d) return { slices: [], total: 0 };
+
+      const localBranches = d.projects
+        .filter((p) => p.localPath && p.sizeBytes > 0)
+        .sort((a, b) => b.sizeBytes - a.sizeBytes);
+
+      const topCount = 10;
+      const top = localBranches.slice(0, topCount);
+      const rest = localBranches.slice(topCount);
+      const restBytes = rest.reduce((acc, p) => acc + p.sizeBytes, 0);
+
+      const slices = top.map((p, idx) => ({
+        id: 'branch:' + p.localPath,
+        label: p.name,
+        sub: p.branch || 'no-git',
+        bytes: p.sizeBytes,
+        color: PALETTE[idx % PALETTE.length],
+        starred: p.starred,
+        starKey: p.localPath || p.repoKey,
+        paths: [p.localPath],
+        isProject: true
+      }));
+
+      if (restBytes > 0) {
+        slices.push({
+          id: 'other-branches',
+          label: 'Other ' + rest.length + ' Local Branches',
+          sub: 'smaller repos & worktrees',
+          bytes: restBytes,
+          color: '#64748b',
+          starred: false,
+          starKey: null,
+          paths: rest.map((p) => p.localPath),
+          isProject: false
+        });
+      }
+
+      if (state.pieMode === 'whole' && d.disk && d.disk.totalBytes > 0) {
+        const localTotal = d.totals.totalLocalBytes;
+        const otherSystem = Math.max(0, d.disk.usedBytes - localTotal);
+        if (otherSystem > 0) {
+          slices.push({
+            id: 'system-other',
+            label: 'Other System Files',
+            sub: 'macOS, apps & caches',
+            bytes: otherSystem,
+            color: '#2a3347',
+            starred: false,
+            starKey: null,
+            paths: null,
+            isProject: false
+          });
+        }
+        if (d.disk.availableBytes > 0) {
+          slices.push({
+            id: 'system-free',
+            label: 'Free Disk Space',
+            sub: 'available on SSD',
+            bytes: d.disk.availableBytes,
+            color: '#16202e',
+            starred: false,
+            starKey: null,
+            paths: null,
+            isProject: false
+          });
+        }
+        return { slices, total: d.disk.totalBytes };
+      }
+
+      const total = slices.reduce((acc, s) => acc + s.bytes, 0);
+      return { slices, total };
+    }
+
+    function updatePieCenter(slices, total) {
+      const labelEl = document.getElementById('pieCenterLabel');
+      const valEl = document.getElementById('pieCenterValue');
+      const subEl = document.getElementById('pieCenterSub');
+
+      if (state.hoveredSlice) {
+        const pct = total > 0 ? ((state.hoveredSlice.bytes / total) * 100).toFixed(1) : '0';
+        labelEl.textContent = (state.hoveredSlice.starred ? '★ ' : '') + state.hoveredSlice.label;
+        valEl.textContent = fmtBytes(state.hoveredSlice.bytes);
+        subEl.textContent = pct + '% · ' + state.hoveredSlice.sub;
+        return;
+      }
+
+      if (state.pieMode === 'whole' && state.data?.disk) {
+        labelEl.textContent = 'System SSD';
+        valEl.textContent = fmtBytes(state.data.disk.usedBytes);
+        subEl.textContent = 'of ' + fmtBytes(state.data.disk.totalBytes) + ' (' + fmtBytes(state.data.disk.availableBytes) + ' free)';
+      } else {
+        labelEl.textContent = 'Local Branches';
+        valEl.textContent = fmtBytes(total);
+        subEl.textContent = state.data.totals.activeCount + ' active · ' + (state.data.totals.worktreeCount || 0) + ' worktrees';
+      }
+    }
+
+    function renderPie() {
+      const svg = document.getElementById('pieSvg');
+      const legend = document.getElementById('pieLegend');
+      svg.innerHTML = '';
+      legend.innerHTML = '';
+
+      const { slices, total } = buildPieSlices();
+      updatePieCenter(slices, total);
+
+      if (total <= 0 || slices.length === 0) {
+        legend.innerHTML = '<div style="color:var(--muted);font-size:12px;">No local storage data.</div>';
+        return;
+      }
+
+      // Ensure tiny slices remain visible & clickable (min 1.5 deg visual floor if > 0)
+      const minDeg = 1.6;
+      const rawDegs = slices.map((s) => (s.bytes / total) * 360);
+      const adjustedDegs = rawDegs.map((deg) => (deg > 0 && deg < minDeg ? minDeg : deg));
+      const degSum = adjustedDegs.reduce((a, b) => a + b, 0);
+      const scale = degSum > 0 ? 360 / degSum : 1;
+
+      let angle = 0;
+      const ns = 'http://www.w3.org/2000/svg';
+
+      slices.forEach((s, idx) => {
+        const span = adjustedDegs[idx] * scale;
+        const start = angle;
+        const end = angle + span;
+        angle = end;
+
+        const gap = slices.length > 1 && span > 3 ? 0.9 : 0;
+        const pathD = describeArc(140, 140, 126, 78, start + gap / 2, end - gap / 2);
+
+        const g = document.createElementNS(ns, 'g');
+        g.setAttribute('class', 'pie-slice' + (state.selectedSliceId === s.id ? ' selected' : ''));
+
+        const p = document.createElementNS(ns, 'path');
+        p.setAttribute('d', pathD);
+        p.setAttribute('fill', s.color);
+        g.appendChild(p);
+
+        if (s.starred) {
+          const starArc = describeArc(140, 140, 132, 128, start + gap / 2, end - gap / 2);
+          const sp = document.createElementNS(ns, 'path');
+          sp.setAttribute('d', starArc);
+          sp.setAttribute('fill', '#f5b942');
+          g.appendChild(sp);
+        }
+
+        g.addEventListener('mouseenter', () => {
+          state.hoveredSlice = s;
+          updatePieCenter(slices, total);
+        });
+        g.addEventListener('mouseleave', () => {
+          state.hoveredSlice = null;
+          updatePieCenter(slices, total);
+        });
+        g.addEventListener('click', () => {
+          if (!s.paths) return;
+          if (state.selectedSliceId === s.id) {
+            state.selectedSliceId = null;
+            state.selectedSlicePaths = null;
+          } else {
+            state.selectedSliceId = s.id;
+            state.selectedSlicePaths = new Set(s.paths);
+            state.selectedSliceLabel = s.label;
+          }
+          render();
+        });
+
+        svg.appendChild(g);
+
+        // Legend row
+        const item = document.createElement('div');
+        item.className = 'legend-item' + (state.selectedSliceId === s.id ? ' selected' : '');
+        const pct = ((s.bytes / total) * 100).toFixed(1);
+
+        const left = document.createElement('div');
+        left.className = 'legend-left';
+        left.innerHTML =
+          '<span class="swatch" style="background:' + s.color + '"></span>' +
+          '<div style="min-width:0;">' +
+            '<div class="legend-name">' + esc(s.label) + '</div>' +
+            '<div class="legend-branch">' + esc(s.sub) + '</div>' +
+          '</div>';
+
+        const right = document.createElement('div');
+        right.className = 'legend-right';
+        right.innerHTML = '<span>' + fmtBytes(s.bytes) + ' (' + pct + '%)</span>';
+
+        if (s.starKey) {
+          const starBtn = document.createElement('button');
+          starBtn.className = 'star-btn' + (s.starred ? ' starred' : '');
+          starBtn.title = s.starred ? 'Unstar (allow batch offload)' : 'Star (keep local)';
+          starBtn.textContent = s.starred ? '★' : '☆';
+          starBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            handleToggleStar(s.starKey, !s.starred);
+          });
+          right.appendChild(starBtn);
+        }
+
+        item.appendChild(left);
+        item.appendChild(right);
+        item.addEventListener('mouseenter', () => {
+          state.hoveredSlice = s;
+          updatePieCenter(slices, total);
+        });
+        item.addEventListener('mouseleave', () => {
+          state.hoveredSlice = null;
+          updatePieCenter(slices, total);
+        });
+        item.addEventListener('click', () => {
+          if (!s.paths) return;
+          if (state.selectedSliceId === s.id) {
+            state.selectedSliceId = null;
+            state.selectedSlicePaths = null;
+          } else {
+            state.selectedSliceId = s.id;
+            state.selectedSlicePaths = new Set(s.paths);
+            state.selectedSliceLabel = s.label;
+          }
+          render();
+        });
+
+        legend.appendChild(item);
+      });
+    }
+
+    async function handleToggleStar(key, nextState) {
+      try {
+        await apiPost('/api/star', { key, starred: nextState });
+        await loadProjects();
+      } catch (err) {
+        showBanner('Star toggle failed: ' + err.message, 'error');
+      }
+    }
+
+    async function handleDehydrateAll(btn) {
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Dehydrating…';
+      try {
+        const res = await apiPost('/api/dehydrate/all', {});
+        showBanner('Dehydrated ' + res.count + ' repo(s) — reclaimed ' + fmtBytes(res.totalReclaimedBytes), 'ok');
+        await loadProjects();
+      } catch (err) {
+        showBanner('Dehydrate all failed: ' + err.message, 'error');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    }
+
+    async function renderBatchModal(opts = { scope: 'unstarred', createRepo: false, force: false, note: '' }) {
+      openModal('Batch Offload to GitHub', '<p style="color:var(--muted)">Running dry-run preflight across local branches…</p>', [
+        { label: 'Cancel', onClick: closeModal }
+      ]);
+
+      const plan = await apiPost('/api/shelve/batch/plan', {
+        scope: opts.scope,
+        createRepo: opts.createRepo,
+        force: opts.force
+      });
+
+      const itemsHtml = plan.items.length === 0
+        ? '<div class="batch-item" style="color:var(--muted)">No matching local branches in this scope.</div>'
+        : plan.items.map((item) => {
+            const statusHtml = item.plan.canProceed
+              ? '<span class="batch-status-ready">READY</span>'
+              : '<span class="batch-status-blocked" title="' + esc(item.plan.blockers.join(' | ')) + '">SKIPPED</span>';
+            const reasonHtml = !item.plan.canProceed
+              ? '<div style="color:var(--red);font-size:11px;margin-top:2px;">' + esc(item.plan.blockers[0] || '') + '</div>'
+              : '<div style="color:var(--muted);font-size:11px;margin-top:2px;">' + esc(item.plan.targetDehydratedRef || item.plan.gitAction) + '</div>';
+            return (
+              '<div class="batch-item">' +
+                '<div style="min-width:0;flex:1;">' +
+                  '<div><strong>' + (item.isStarred ? '★ ' : '') + esc(item.name) + '</strong> <span style="color:var(--muted)">(' + esc(item.branch) + ')</span></div>' +
+                  reasonHtml +
+                '</div>' +
+                '<div style="text-align:right;flex-shrink:0;">' +
+                  '<div>' + fmtBytes(item.sizeBytes) + '</div>' +
+                  statusHtml +
+                '</div>' +
+              '</div>'
+            );
+          }).join('');
+
+      const body =
+        '<div class="tabs" id="batchScopeTabs" style="margin-bottom:12px;">' +
+          '<button class="tab ' + (opts.scope === 'unstarred' ? 'active' : '') + '" data-scope="unstarred">All Unstarred (keep ★ local)</button>' +
+          '<button class="tab ' + (opts.scope === 'starred' ? 'active' : '') + '" data-scope="starred">All Starred ★</button>' +
+          '<button class="tab ' + (opts.scope === 'all' ? 'active' : '') + '" data-scope="all">All Eligible Local</button>' +
+        '</div>' +
+        '<p style="font-size:13px;margin:8px 0;">' +
+          '<strong style="color:var(--green)">' + plan.readyCount + ' ready</strong> · ' +
+          '<strong style="color:var(--red)">' + plan.blockedCount + ' safely skipped</strong> · ' +
+          '<strong>' + fmtBytes(plan.totalFreeableBytes) + '</strong> will be freed' +
+        '</p>' +
+        '<div class="batch-list">' + itemsHtml + '</div>' +
+        '<div style="margin:10px 0 6px;">' +
+          '<label for="batchNoteInput" style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px;">Shared handoff note for AI agents (written to <code>REPOSHELF_HANDOFF.md</code> on every offloaded branch)</label>' +
+          '<input type="text" id="batchNoteInput" value="' + esc(opts.note || '') + '" placeholder="e.g. Offloading inactive branches; pick up from REPOSHELF_HANDOFF.md" style="width:100%;" />' +
+        '</div>' +
+        '<label class="check-row"><input type="checkbox" id="batchCreateRepo" ' + (opts.createRepo ? 'checked' : '') + ' /> Auto-create private GitHub repos for local-only repos</label>' +
+        '<label class="check-row"><input type="checkbox" id="batchForce" ' + (opts.force ? 'checked' : '') + ' /> Force discard unaccounted ignored files (e.g. local SQLite/assets)</label>';
+
+      openModal('Batch Offload to GitHub', body, [
+        { label: 'Cancel', onClick: closeModal },
+        {
+          label: 'Confirm Offload ' + plan.readyCount + ' Ready Branch(es)',
+          id: 'confirmBatchBtn',
+          className: 'warn',
+          disabled: plan.readyCount === 0,
+          onClick: async () => {
+            const noteVal = document.getElementById('batchNoteInput')?.value?.trim() || '';
+            const btn = document.getElementById('confirmBatchBtn');
+            btn.disabled = true;
+            btn.textContent = 'Offloading ' + plan.readyCount + ' branch(es)…';
+            try {
+              const res = await apiPost('/api/shelve/batch', {
+                scope: opts.scope,
+                createRepo: opts.createRepo,
+                force: opts.force,
+                note: noteVal || undefined
+              });
+              closeModal();
+              showBanner(
+                'Batch offloaded ' + res.succeeded.length + ' branch(es) (' + fmtBytes(res.totalFreedBytes) + ' freed), skipped ' + res.skipped.length + ', failed ' + res.failed.length,
+                res.failed.length > 0 ? 'error' : 'ok'
+              );
+              await loadProjects();
+            } catch (err) {
+              closeModal();
+              showBanner('Batch offload failed: ' + err.message, 'error');
+            }
+          }
+        }
+      ]);
+
+      document.querySelectorAll('#batchScopeTabs .tab').forEach((t) => {
+        t.addEventListener('click', () => {
+          const noteVal = document.getElementById('batchNoteInput')?.value || '';
+          renderBatchModal({ ...opts, scope: t.dataset.scope, note: noteVal });
+        });
+      });
+      document.getElementById('batchCreateRepo').addEventListener('change', (e) => {
+        const noteVal = document.getElementById('batchNoteInput')?.value || '';
+        renderBatchModal({ ...opts, createRepo: e.target.checked, note: noteVal });
+      });
+      document.getElementById('batchForce').addEventListener('change', (e) => {
+        const noteVal = document.getElementById('batchNoteInput')?.value || '';
+        renderBatchModal({ ...opts, force: e.target.checked, note: noteVal });
+      });
     }
 
     async function handleAddRoot() {
@@ -612,7 +1262,6 @@ export function renderDashboardHtml(sessionToken: string): string {
         showBanner('Peek error: ' + err.message, 'error');
       }
     }
-    window.__peek = handlePeek;
 
     function render() {
       const d = state.data;
@@ -625,14 +1274,37 @@ export function renderDashboardHtml(sessionToken: string): string {
       document.getElementById('statActive').textContent = d.totals.activeCount + ' / ' + (d.totals.worktreeCount || 0);
       document.getElementById('statCloud').textContent = d.totals.shelvedCount + ' / ' + d.totals.cloudCount;
 
+      renderPie();
+
+      const chip = document.getElementById('sliceChip');
+      if (state.selectedSlicePaths) {
+        chip.classList.add('show');
+        document.getElementById('sliceChipText').textContent = 'Filtered to slice: ' + (state.selectedSliceLabel || '');
+      } else {
+        chip.classList.remove('show');
+      }
+
       const q = state.search.trim().toLowerCase();
       const filtered = d.projects.filter((p) => {
-        if (state.filter === 'worktrees') {
+        if (state.selectedSlicePaths && (!p.localPath || !state.selectedSlicePaths.has(p.localPath))) {
+          return false;
+        }
+        if (state.filter === 'starred') {
+          if (!p.starred) return false;
+        } else if (state.filter === 'worktrees') {
           if (!p.isWorktree) return false;
         } else if (state.filter !== 'all' && p.state !== state.filter) {
           return false;
         }
-        if (q && !p.name.toLowerCase().includes(q) && !(p.githubRepo || '').toLowerCase().includes(q) && !(p.localPath || '').toLowerCase().includes(q)) return false;
+        if (
+          q &&
+          !p.name.toLowerCase().includes(q) &&
+          !(p.branch || '').toLowerCase().includes(q) &&
+          !(p.githubRepo || '').toLowerCase().includes(q) &&
+          !(p.localPath || '').toLowerCase().includes(q)
+        ) {
+          return false;
+        }
         return true;
       });
 
@@ -663,7 +1335,10 @@ export function renderDashboardHtml(sessionToken: string): string {
 
         row.innerHTML =
           '<div>' +
-            '<div class="project-title">' + esc(p.name) + wtPill + noGitPill + ghLinkHtml + '</div>' +
+            '<div class="project-title">' +
+              '<button class="star-btn ' + (p.starred ? 'starred' : '') + '" title="' + (p.starred ? 'Unstar' : 'Star as important') + '">' + (p.starred ? '★' : '☆') + '</button>' +
+              esc(p.name) + wtPill + noGitPill + ghLinkHtml +
+            '</div>' +
             '<div class="project-meta">' + esc(metaParts.join(' · ') || 'local folder') + '</div>' +
           '</div>' +
           '<div><span class="badge ' + p.state + '">' + p.state + '</span></div>' +
@@ -672,6 +1347,9 @@ export function renderDashboardHtml(sessionToken: string): string {
             (p.reclaimableBytes > 0 ? '<div class="bloat">-' + fmtBytes(p.reclaimableBytes) + ' bloat</div>' : '') +
           '</div>' +
           '<div class="actions"></div>';
+
+        const starBtn = row.querySelector('.star-btn');
+        starBtn.addEventListener('click', () => handleToggleStar(p.localPath || p.repoKey, !p.starred));
 
         const actions = row.querySelector('.actions');
         if (p.localPath && p.reclaimableBytes > 0 && p.state !== 'shelved') {
@@ -705,10 +1383,32 @@ export function renderDashboardHtml(sessionToken: string): string {
       }
     }
 
+    document.getElementById('modeWholeBtn').addEventListener('click', () => {
+      state.pieMode = 'whole';
+      document.getElementById('modeWholeBtn').classList.add('active');
+      document.getElementById('modeLocalBtn').classList.remove('active');
+      document.getElementById('legendTitle').textContent = 'System Disk Slices by Local Branch';
+      renderPie();
+    });
+    document.getElementById('modeLocalBtn').addEventListener('click', () => {
+      state.pieMode = 'local';
+      document.getElementById('modeLocalBtn').classList.add('active');
+      document.getElementById('modeWholeBtn').classList.remove('active');
+      document.getElementById('legendTitle').textContent = 'Local Branches Breakdown';
+      renderPie();
+    });
+    document.getElementById('sliceChipClear').addEventListener('click', () => {
+      state.selectedSliceId = null;
+      state.selectedSlicePaths = null;
+      render();
+    });
+    document.getElementById('dehydrateAllBtn').addEventListener('click', (e) => handleDehydrateAll(e.target));
+    document.getElementById('batchOffloadBtn').addEventListener('click', () => renderBatchModal());
+
     document.getElementById('filterTabs').addEventListener('click', (e) => {
       const btn = e.target.closest('.tab');
       if (!btn) return;
-      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      document.querySelectorAll('#filterTabs .tab').forEach(t => t.classList.remove('active'));
       btn.classList.add('active');
       state.filter = btn.dataset.filter;
       render();
