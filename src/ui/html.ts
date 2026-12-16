@@ -201,6 +201,10 @@ export function renderDashboardHtml(sessionToken: string): string {
       color: var(--muted);
       letter-spacing: 0.04em;
     }
+    .pill.wt {
+      background: rgba(110, 168, 254, 0.16);
+      color: var(--accent);
+    }
     .project-meta {
       margin-top: 4px;
       font-size: 12px;
@@ -311,7 +315,7 @@ export function renderDashboardHtml(sessionToken: string): string {
         <div class="stat-value" style="color: var(--magenta)" id="statBloat">—</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">Active / Dehydrated</div>
+        <div class="stat-label">Active / Worktrees</div>
         <div class="stat-value" id="statActive">—</div>
       </div>
       <div class="stat-card">
@@ -324,6 +328,7 @@ export function renderDashboardHtml(sessionToken: string): string {
       <div class="tabs" id="filterTabs">
         <button class="tab active" data-filter="all">All</button>
         <button class="tab" data-filter="active">Active</button>
+        <button class="tab" data-filter="worktrees">Worktrees</button>
         <button class="tab" data-filter="dehydrated">Dehydrated</button>
         <button class="tab" data-filter="shelved">Shelved</button>
         <button class="tab" data-filter="cloud">Cloud</button>
@@ -489,9 +494,14 @@ export function renderDashboardHtml(sessionToken: string): string {
         ? '<label class="check-row"><input type="checkbox" id="optForce" ' + (opts.force ? 'checked' : '') + ' /> Force discard unaccounted ignored files</label>'
         : '';
 
+      const targetRefHtml = plan.targetDehydratedRef
+        ? '<p><strong>Target Ref:</strong> <code>' + esc(plan.targetDehydratedRef) + '</code> <span style="color:var(--muted)">(keeps main &amp; dev clean)</span></p>'
+        : '';
+
       const body =
         '<p><strong>Project:</strong> ' + esc(plan.name) + ' (' + fmtBytes(plan.localSizeBytes) + ')</p>' +
         '<p><strong>Git Action:</strong> ' + esc(plan.gitAction) + ' on branch <code>' + esc(plan.branch) + '</code></p>' +
+        targetRefHtml +
         '<p><strong>Vault Secrets:</strong> ' + (plan.vaultCandidates.length ? plan.vaultCandidates.map(f => esc(f.relPath)).join(', ') : 'none') + '</p>' +
         '<p><strong>Stub:</strong> ' + (plan.willCreateStub ? 'Leave .reposhelf.json stub' : 'Remove folder completely') + '</p>' +
         ignoredHtml + oversizedHtml + createRepoOpt + forceOpt + blockersHtml;
@@ -599,16 +609,20 @@ export function renderDashboardHtml(sessionToken: string): string {
       if (!d) return;
 
       document.getElementById('subtitle').textContent =
-        'Roots: ' + d.roots.join(', ') + (d.ghUser ? ' · GitHub @' + d.ghUser : '');
+        'Scanning ' + d.roots.length + ' root(s)' + (d.ghUser ? ' · GitHub @' + d.ghUser : '');
       document.getElementById('statLocal').textContent = fmtBytes(d.totals.totalLocalBytes);
       document.getElementById('statBloat').textContent = fmtBytes(d.totals.totalReclaimableBytes);
-      document.getElementById('statActive').textContent = d.totals.activeCount + ' / ' + d.totals.dehydratedCount;
+      document.getElementById('statActive').textContent = d.totals.activeCount + ' / ' + (d.totals.worktreeCount || 0);
       document.getElementById('statCloud').textContent = d.totals.shelvedCount + ' / ' + d.totals.cloudCount;
 
       const q = state.search.trim().toLowerCase();
       const filtered = d.projects.filter((p) => {
-        if (state.filter !== 'all' && p.state !== state.filter) return false;
-        if (q && !p.name.toLowerCase().includes(q) && !(p.githubRepo || '').toLowerCase().includes(q)) return false;
+        if (state.filter === 'worktrees') {
+          if (!p.isWorktree) return false;
+        } else if (state.filter !== 'all' && p.state !== state.filter) {
+          return false;
+        }
+        if (q && !p.name.toLowerCase().includes(q) && !(p.githubRepo || '').toLowerCase().includes(q) && !(p.localPath || '').toLowerCase().includes(q)) return false;
         return true;
       });
 
@@ -629,15 +643,17 @@ export function renderDashboardHtml(sessionToken: string): string {
         if (p.branch) metaParts.push('branch: ' + p.branch);
         if (p.dirtySummary) metaParts.push('⚠ ' + p.dirtySummary);
         if (p.hasVault) metaParts.push('🔐 ' + p.vaultFileCount + ' vaulted');
+        if (p.localPath) metaParts.push(p.localPath.replace(/^\/Users\/[^/]+/, '~'));
 
         const ghLinkHtml = p.githubRepo
           ? '<a class="gh-link" href="https://github.com/' + esc(p.githubRepo) + '" target="_blank" rel="noreferrer">↗</a>'
           : '';
+        const wtPill = p.isWorktree ? '<span class="pill wt">WORKTREE</span>' : '';
         const noGitPill = !p.isGitRepo ? '<span class="pill">NO GIT</span>' : '';
 
         row.innerHTML =
           '<div>' +
-            '<div class="project-title">' + esc(p.name) + noGitPill + ghLinkHtml + '</div>' +
+            '<div class="project-title">' + esc(p.name) + wtPill + noGitPill + ghLinkHtml + '</div>' +
             '<div class="project-meta">' + esc(metaParts.join(' · ') || 'local folder') + '</div>' +
           '</div>' +
           '<div><span class="badge ' + p.state + '">' + p.state + '</span></div>' +

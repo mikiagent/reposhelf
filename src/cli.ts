@@ -16,7 +16,7 @@ import { browseGitHubPath, getGhAuthUser, isGhAvailable } from './github.js';
 import { startUiServer } from './ui/server.js';
 import { deleteVault, inspectVault, isKeychainBacked, listVaults } from './vault.js';
 
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 
 interface ParsedArgs {
   positional: string[];
@@ -87,7 +87,10 @@ ${c('bold', 'COMMON OPTIONS')}
   --public                   Use with --create-repo to create a public GitHub repo
   --install                  Auto-run package manager install after wake
   --full                     Perform a full clone instead of --filter=blob:none on wake
-  --keep-wip                 Keep temporary remote WIP branch on GitHub after wake
+  --push-branch              Push clean unpushed commits directly to branch instead of dehydrated/
+  --keep-dehydrated          Keep temporary remote dehydrated/ branch on GitHub after wake
+  --include-non-git          Include non-Git directories when scanning default roots
+  --worktrees                Show only linked Git worktrees in status
   --local-only               Skip GitHub cloud repo listing in status
   --refresh                  Bypass 5-minute GitHub repo cache
   --json                     Output machine-readable JSON
@@ -107,11 +110,22 @@ async function cmdInit(args: ParsedArgs): Promise<void> {
 async function cmdStatus(args: ParsedArgs): Promise<void> {
   const rootFlag = typeof args.flags.root === 'string' ? [args.flags.root] : undefined;
   const includeCloud = args.flags['local-only'] ? false : true;
+  const includeNonGit = args.flags['include-non-git'] ? true : undefined;
   const refreshCloud = Boolean(args.flags.refresh);
   const sort =
     args.flags.sort === 'name' || args.flags.sort === 'recent' ? args.flags.sort : 'size';
 
-  const summary = await scanProjects({ roots: rootFlag, includeCloud, refreshCloud, sort });
+  const summary = await scanProjects({
+    roots: rootFlag,
+    includeCloud,
+    includeNonGit,
+    refreshCloud,
+    sort,
+  });
+
+  if (args.flags.worktrees) {
+    summary.projects = summary.projects.filter((p) => p.isWorktree);
+  }
 
   if (args.flags.json) {
     console.log(JSON.stringify(summary, null, 2));
@@ -130,7 +144,8 @@ async function cmdStatus(args: ParsedArgs): Promise<void> {
   console.log(renderProjectTable(summary.projects));
   console.log('');
   console.log(
-    `${c('bold', 'Summary:')} ${c('green', `${summary.totals.activeCount} active`)} · ` +
+    `${c('bold', 'Summary:')} ${c('green', `${summary.totals.activeCount} active`)} ` +
+      `(${summary.totals.worktreeCount} worktrees) · ` +
       `${c('cyan', `${summary.totals.dehydratedCount} dehydrated`)} · ` +
       `${c('yellow', `${summary.totals.shelvedCount} shelved`)} · ` +
       `${c('gray', `${summary.totals.cloudCount} cloud`)}`
@@ -203,6 +218,7 @@ async function cmdShelve(args: ParsedArgs): Promise<void> {
     createRepo: Boolean(args.flags['create-repo']),
     isPublic: Boolean(args.flags.public),
     wipOnly: Boolean(args.flags['wip-only']),
+    pushBranch: Boolean(args.flags['push-branch']),
     roots: rootFlag,
   };
 
@@ -215,6 +231,9 @@ async function cmdShelve(args: ParsedArgs): Promise<void> {
     console.log(`\n${c('bold', `Shelve Plan: ${plan.name}`)}`);
     console.log(`  Local size:   ${formatBytes(plan.localSizeBytes)}`);
     console.log(`  Git action:   ${plan.gitAction} (branch: ${plan.branch})`);
+    if (plan.targetDehydratedRef) {
+      console.log(`  Target ref:   ${plan.targetDehydratedRef}`);
+    }
     console.log(`  Remote:       ${plan.githubRepo ?? plan.remoteUrl ?? 'none'}`);
     console.log(`  Vault files:  ${plan.vaultCandidates.map((f) => f.relPath).join(', ') || 'none'}`);
     console.log(`  Create stub:  ${plan.willCreateStub ? 'yes (.reposhelf.json)' : 'no (--no-stub)'}`);
@@ -258,7 +277,7 @@ async function cmdWake(args: ParsedArgs): Promise<void> {
     dir: typeof args.flags.dir === 'string' ? args.flags.dir : undefined,
     install: Boolean(args.flags.install),
     fullClone: Boolean(args.flags.full),
-    keepWip: Boolean(args.flags['keep-wip']),
+    keepWip: Boolean(args.flags['keep-wip'] || args.flags['keep-dehydrated']),
     roots: rootFlag,
   });
 

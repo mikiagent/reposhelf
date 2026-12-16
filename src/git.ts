@@ -32,6 +32,8 @@ export async function inspectGitRepo(repoPath: string): Promise<GitInspection> {
   if (!inside) {
     return {
       isGitRepo: false,
+      isWorktree: false,
+      mainWorktreePath: null,
       branch: '',
       headSha: null,
       remoteName: null,
@@ -45,6 +47,19 @@ export async function inspectGitRepo(repoPath: string): Promise<GitInspection> {
       isDirty: false,
     };
   }
+
+  // Linked worktree detection
+  const [gitDirRes, commonDirRes] = await Promise.all([
+    tryExecFile('git', ['rev-parse', '--git-dir'], { cwd: repoPath }),
+    tryExecFile('git', ['rev-parse', '--git-common-dir'], { cwd: repoPath }),
+  ]);
+  const resolvedGitDir = gitDirRes.ok ? path.resolve(repoPath, gitDirRes.stdout.trim()) : '';
+  const resolvedCommonDir = commonDirRes.ok ? path.resolve(repoPath, commonDirRes.stdout.trim()) : '';
+  const isWorktree = Boolean(resolvedGitDir && resolvedCommonDir && resolvedGitDir !== resolvedCommonDir);
+  const mainWorktreePath =
+    isWorktree && path.basename(resolvedCommonDir) === '.git'
+      ? path.dirname(resolvedCommonDir)
+      : null;
 
   // Branch name (works even on unborn HEAD)
   const symRef = await tryExecFile('git', ['symbolic-ref', '--short', 'HEAD'], { cwd: repoPath });
@@ -118,6 +133,8 @@ export async function inspectGitRepo(repoPath: string): Promise<GitInspection> {
 
   return {
     isGitRepo: true,
+    isWorktree,
+    mainWorktreePath,
     branch: branch || 'main',
     headSha,
     remoteName,
@@ -132,19 +149,29 @@ export async function inspectGitRepo(repoPath: string): Promise<GitInspection> {
   };
 }
 
+export function buildDehydratedRefName(baseBranch: string, repoPath: string): string {
+  const sanitizedBranch = (baseBranch || 'HEAD').replace(/[^a-zA-Z0-9._-]/g, '-');
+  const sanitizedDir = path.basename(repoPath).replace(/[^a-zA-Z0-9._-]/g, '-');
+  const compactTs = new Date().toISOString().replace(/[:.]/g, '-');
+  return `refs/heads/dehydrated/${sanitizedBranch}/${sanitizedDir}-${compactTs}`;
+}
+
 export async function createAndPushWipSnapshot(
   repoPath: string,
   remote: string,
   baseBranch: string,
-  headSha: string | null
+  headSha: string | null,
+  options: { excludePaths?: string[]; refName?: string } = {}
 ): Promise<{ wipRef: string; wipSha: string }> {
-  const sanitizedBranch = baseBranch.replace(/[^a-zA-Z0-9._-]/g, '-');
-  const compactTs = new Date().toISOString().replace(/[:.]/g, '-');
-  const wipRef = `refs/heads/reposhelf/wip/${sanitizedBranch}-${compactTs}`;
+  const wipRef = options.refName ?? buildDehydratedRefName(baseBranch, repoPath);
   const tmpIndex = path.join(os.tmpdir(), `reposhelf-idx-${process.pid}-${Date.now()}`);
 
   try {
-    const realIndex = path.join(repoPath, '.git', 'index');
+    // Use git rev-parse --git-path index so linked worktrees (where .git is a file) work cleanly
+    const gitIndexRes = await tryExecFile('git', ['rev-parse', '--git-path', 'index'], { cwd: repoPath });
+    const realIndex = gitIndexRes.ok
+      ? path.resolve(repoPath, gitIndexRes.stdout.trim())
+      : path.join(repoPath, '.git', 'index');
     try {
       await fs.copyFile(realIndex, tmpIndex);
     } catch {
@@ -153,10 +180,19 @@ export async function createAndPushWipSnapshot(
 
     const env = { GIT_INDEX_FILE: tmpIndex };
     await execFileAsync('git', ['add', '-A'], { cwd: repoPath, env });
+
+    if (options.excludePaths && options.excludePaths.length > 0) {
+      await tryExecFile(
+        'git',
+        ['rm', '--cached', '--ignore-unmatch', '-f', '--', ...options.excludePaths],
+        { cwd: repoPath, env }
+      );
+    }
+
     const treeRes = await execFileAsync('git', ['write-tree'], { cwd: repoPath, env });
     const treeSha = treeRes.stdout.trim();
 
-    const message = `reposhelf: WIP snapshot from ${baseBranch} on ${os.hostname()} (${new Date().toISOString()})`;
+    const message = `reposhelf: dehydrated snapshot from ${baseBranch} on ${os.hostname()} (${new Date().toISOString()})`;
     const commitArgs = ['commit-tree', treeSha];
     if (headSha) {
       commitArgs.push('-p', headSha);
@@ -173,6 +209,10 @@ export async function createAndPushWipSnapshot(
   } finally {
     await fs.unlink(tmpIndex).catch(() => {});
   }
+}
+
+export async function pruneWorktreeOnMain(mainWorktreePath: string): Promise<void> {
+  await tryExecFile('git', ['-C', mainWorktreePath, 'worktree', 'prune']);
 }
 
 export async function pushBranchAndVerify(

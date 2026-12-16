@@ -114,6 +114,7 @@ test('3. lossless shelve + wake restores dirty tree, deleted file, untracked fil
   const shelveRes = await executeShelve(repoDir);
   assert.equal(shelveRes.executed, true);
   assert.ok(shelveRes.wipRef);
+  assert.ok(shelveRes.wipRef!.startsWith('refs/heads/dehydrated/'));
   assert.ok(shelveRes.wipSha);
   assert.equal(shelveRes.vaultSummary?.fileCount, 1);
 
@@ -254,4 +255,80 @@ test('6. non-git folder scanning and safe dehydrate removes node_modules & Cargo
   await assert.rejects(() => fs.stat(path.join(nonGitDir, 'node_modules')));
   await assert.rejects(() => fs.stat(path.join(nonGitDir, 'target')));
   assert.equal(await fs.readFile(path.join(distDir, 'important.txt'), 'utf8'), 'keep me');
+});
+
+test('7. linked git worktree shelve pushes to dehydrated/ without leaking untracked .env and prunes main', async () => {
+  const { repoDir: mainRepo, bareDir } = await createTempRepoWithRemote('wt-main');
+  const mainHeadBefore = await git(mainRepo, ['rev-parse', 'HEAD']);
+  const wtDir = path.join(tempRoot, 'wt-feature');
+  await git(mainRepo, ['worktree', 'add', '-b', 'feat/worktree-test', wtDir]);
+
+  // Dirty the worktree and add an untracked .env that is NOT in .gitignore
+  await fs.writeFile(path.join(wtDir, '.gitignore'), 'node_modules/\n');
+  await fs.writeFile(path.join(wtDir, 'index.ts'), 'export const wt = true;\n');
+  await fs.writeFile(path.join(wtDir, '.env'), 'UNTRACKED_SECRET=must_not_leak\n');
+
+  const scan = await scanProjects({ roots: [tempRoot], includeCloud: false });
+  const mainEntry = scan.projects.find((p) => p.localPath === mainRepo);
+  const wtEntry = scan.projects.find((p) => p.localPath === wtDir);
+  assert.ok(mainEntry);
+  assert.ok(wtEntry);
+  assert.equal(mainEntry.isWorktree, false);
+  assert.equal(wtEntry.isWorktree, true);
+
+  const shelveRes = await executeShelve(wtDir);
+  assert.ok(shelveRes.wipRef?.startsWith('refs/heads/dehydrated/feat-worktree-test/'));
+  assert.equal(shelveRes.vaultSummary?.fileCount, 1);
+
+  // Verify main branch on remote is untouched
+  const mainRemoteAfter = await execFileAsync('git', ['ls-remote', bareDir, 'refs/heads/main']);
+  assert.ok(mainRemoteAfter.stdout.includes(mainHeadBefore));
+
+  // Verify .env was NOT pushed inside the dehydrated tree
+  const treeFiles = await execFileAsync('git', [
+    '--git-dir',
+    bareDir,
+    'ls-tree',
+    '-r',
+    '--name-only',
+    shelveRes.wipSha!,
+  ]);
+  assert.equal(treeFiles.stdout.split('\n').includes('.env'), false);
+
+  // Verify worktree was pruned on main repo
+  const wtList = await git(mainRepo, ['worktree', 'list']);
+  assert.equal(wtList.includes('wt-feature'), false);
+
+  // Wake worktree and verify .env + modified index.ts restored and remote dehydrated ref cleaned
+  const wakeRes = await executeWake(wtDir);
+  assert.equal(wakeRes.restoredWip, true);
+  assert.equal(wakeRes.cleanedRemoteWip, true);
+  assert.deepEqual(wakeRes.restoredVaultFiles, ['.env']);
+  assert.equal(await fs.readFile(path.join(wtDir, 'index.ts'), 'utf8'), 'export const wt = true;\n');
+  assert.equal(
+    await fs.readFile(path.join(wtDir, '.env'), 'utf8'),
+    'UNTRACKED_SECRET=must_not_leak\n'
+  );
+  const afterWake = await execFileAsync('git', ['ls-remote', bareDir, shelveRes.wipRef!]);
+  assert.equal(afterWake.stdout.trim(), '');
+});
+
+test('8. recursive nested repo discovery finds group/subrepo while skipping node_modules and dot-dirs', async () => {
+  const nestedRoot = path.join(tempRoot, 'nested-root');
+  const subRepo = path.join(nestedRoot, 'group', 'subrepo');
+  const skippedDot = path.join(nestedRoot, '.hidden', 'repo');
+  const skippedNm = path.join(nestedRoot, 'node_modules', 'dep');
+
+  await fs.mkdir(subRepo, { recursive: true });
+  await fs.mkdir(skippedDot, { recursive: true });
+  await fs.mkdir(skippedNm, { recursive: true });
+  await execFileAsync('git', ['init', '-b', 'main', subRepo]);
+  await execFileAsync('git', ['init', '-b', 'main', skippedDot]);
+  await execFileAsync('git', ['init', '-b', 'main', skippedNm]);
+
+  const scan = await scanProjects({ roots: [nestedRoot], includeCloud: false, maxDepth: 3 });
+  const names = scan.projects.map((p) => p.name);
+  assert.ok(names.includes('subrepo'));
+  assert.equal(names.includes('repo'), false);
+  assert.equal(names.includes('dep'), false);
 });

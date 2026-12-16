@@ -92,6 +92,9 @@ export function renderProjectTable(projects: ProjectInfo[]): string {
     const localStr = p.sizeBytes > 0 ? formatBytes(p.sizeBytes) : '—';
     const bloatStr = p.reclaimableBytes > 0 ? formatBytes(p.reclaimableBytes) : '—';
     const statusParts: string[] = [];
+    if (p.isWorktree) {
+      statusParts.push('[wt]');
+    }
     if (!p.isGitRepo) {
       statusParts.push('no-git');
     } else if (p.branch) {

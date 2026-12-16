@@ -8,8 +8,11 @@ export interface StubManifest {
   githubRepo?: string;
   branch: string;
   baseSha: string | null;
+  dehydratedRef?: string | null;
   wipRef: string | null;
   wipSha: string | null;
+  isWorktree?: boolean;
+  mainWorktreePath?: string | null;
   vaultedFiles: string[];
   shelvedAt: string;
   hostname: string;
@@ -51,6 +54,8 @@ export interface OversizedFileEntry {
 
 export interface GitInspection {
   isGitRepo: boolean;
+  isWorktree: boolean;
+  mainWorktreePath: string | null;
   branch: string;
   headSha: string | null;
   remoteName: string | null;
@@ -70,6 +75,8 @@ export interface ProjectInfo {
   repoKey: string;
   state: RepoState;
   isGitRepo: boolean;
+  isWorktree: boolean;
+  mainWorktreePath: string | null;
   localPath: string | null;
   githubRepo: string | null;
   remoteUrl: string | null;
@@ -96,6 +103,7 @@ export interface ScanSummary {
     dehydratedCount: number;
     shelvedCount: number;
     cloudCount: number;
+    worktreeCount: number;
   };
   roots: string[];
   ghAvailable: boolean;
@@ -118,18 +126,21 @@ export interface DehydrateResult {
   dryRun: boolean;
 }
 
-export type ShelveGitAction = 'already-synced' | 'push-branch' | 'wip-snapshot' | 'create-and-push';
+export type ShelveGitAction = 'already-synced' | 'dehydrated-tree' | 'push-branch' | 'create-and-push';
 
 export interface ShelvePlan {
   targetPath: string;
   name: string;
   isGitRepo: boolean;
+  isWorktree: boolean;
+  mainWorktreePath: string | null;
   repoKey: string;
   branch: string;
   headSha: string | null;
   remoteUrl: string | null;
   githubRepo: string | null;
   gitAction: ShelveGitAction;
+  targetDehydratedRef: string | null;
   localSizeBytes: number;
   reclaimableArtifacts: ArtifactEntry[];
   vaultCandidates: IgnoredFileEntry[];
@@ -148,6 +159,7 @@ export interface ShelveOptions {
   createRepo?: boolean;
   isPublic?: boolean;
   wipOnly?: boolean;
+  pushBranch?: boolean;
   maxFileSizeMb?: number;
   roots?: string[];
 }
@@ -194,11 +206,14 @@ export interface RegistryEntry {
   repoKey: string;
   name: string;
   state: RepoState;
+  isWorktree?: boolean;
+  mainWorktreePath?: string | null;
   localPath: string | null;
   remoteUrl: string | null;
   githubRepo: string | null;
   branch: string | null;
   baseSha: string | null;
+  dehydratedRef?: string | null;
   wipRef: string | null;
   wipSha: string | null;
   updatedAt: string;

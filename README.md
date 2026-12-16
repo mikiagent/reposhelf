@@ -17,6 +17,10 @@ Every project in your workspace lives in one of three states (plus `cloud` for u
 RepoShelf is designed around strict data-loss prevention:
 
 - **Never touches your `.git/index`** when snapshotting uncommitted work (uses a temporary `GIT_INDEX_FILE`).
+- **Keeps `main` and `dev` clean** — dirty repos and linked Git worktrees are pushed to `refs/heads/dehydrated/<branch>/<dir>-<ts>` by default (pass `--push-branch` to push clean commits directly).
+- **Never leaks `.env` secrets** — both ignored and untracked `.env*` / secret files are excluded from `dehydrated/` snapshots and stored in the local AES-256-GCM vault.
+- **Linked Git worktree support** — detects `.git` file worktrees, gives each worktree its own registry & vault key, and prunes worktree metadata on the main repo when shelved.
+- **Machine-wide discovery** — automatically scans `~/Documents`, `~/dev`, `~/Code`, `~/Projects`, `~/Desktop`, and `~` when no `--root` is configured.
 - **Verifies remote SHA via `git ls-remote`** before deleting any local files.
 - **Refuses to shelve** if non-ignored files exceed GitHub's file size limit (default 95 MB) or if unaccounted ignored files (e.g. local `.sqlite` databases, `.glb` assets) are present (unless `--force` is explicitly passed).
 - **Encrypted local vault** — `.env*`, `.dev.vars`, `.npmrc`, etc. are compressed, encrypted with AES-256-GCM (master key stored in macOS Keychain or `0600` key file), and verified by SHA-256 round-trip before local deletion.

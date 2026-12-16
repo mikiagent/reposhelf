@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
@@ -178,17 +179,69 @@ export async function writeStubFiles(dirPath: string, manifest: StubManifest): P
   await fs.writeFile(path.join(dirPath, STUB_README_NAME), readme, 'utf8');
 }
 
-export function makeRepoKey(params: { githubRepo?: string | null; remoteUrl?: string | null; name: string; localPath?: string | null }): string {
+export interface RootSpec {
+  dir: string;
+  maxDepth: number;
+}
+
+export async function discoverDefaultRoots(): Promise<RootSpec[]> {
+  const home = os.homedir();
+  const candidates: RootSpec[] = [
+    { dir: path.join(home, 'Documents'), maxDepth: 3 },
+    { dir: path.join(home, 'dev'), maxDepth: 3 },
+    { dir: path.join(home, 'Code'), maxDepth: 3 },
+    { dir: path.join(home, 'Projects'), maxDepth: 3 },
+    { dir: path.join(home, 'src'), maxDepth: 3 },
+    { dir: path.join(home, 'workspace'), maxDepth: 3 },
+    { dir: path.join(home, 'Desktop'), maxDepth: 2 },
+    { dir: home, maxDepth: 1 },
+  ];
+
+  const found: RootSpec[] = [];
+  for (const cand of candidates) {
+    try {
+      const stat = await fs.stat(cand.dir);
+      if (stat.isDirectory()) {
+        found.push(cand);
+      }
+    } catch {
+      // skip nonexistent default dir
+    }
+  }
+
+  const cwd = path.resolve(process.cwd());
+  const covered = found.some(
+    (r) => cwd === r.dir || (r.maxDepth > 1 && cwd.startsWith(r.dir + path.sep))
+  );
+  if (!covered) {
+    found.push({ dir: cwd, maxDepth: 3 });
+  }
+
+  return found;
+}
+
+export function makeRepoKey(params: {
+  githubRepo?: string | null;
+  remoteUrl?: string | null;
+  name: string;
+  localPath?: string | null;
+  isWorktree?: boolean;
+}): string {
+  const wtSuffix =
+    params.isWorktree && params.localPath
+      ? `::wt-${crypto.createHash('sha256').update(path.resolve(params.localPath)).digest('hex').slice(0, 8)}`
+      : '';
+
   if (params.githubRepo) {
-    return `gh:${params.githubRepo.toLowerCase()}`;
+    return `gh:${params.githubRepo.toLowerCase()}${wtSuffix}`;
   }
   if (params.remoteUrl) {
-    return `remote:${params.remoteUrl.trim().toLowerCase()}`;
+    return `remote:${params.remoteUrl.trim().toLowerCase()}${wtSuffix}`;
   }
   if (params.localPath) {
     return `local:${path.resolve(params.localPath)}`;
   }
-  return `name:${params.name.toLowerCase()}`;
+  return `name:${params.name.toLowerCase()}${wtSuffix}`;
 }
 
 export function safeVaultFileName(repoKey: string): string {

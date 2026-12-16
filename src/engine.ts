@@ -7,14 +7,18 @@ import {
   detectInstallCommand,
   findOversizedFiles,
   findRebuildableArtifacts,
+  findUntrackedVaultCandidates,
   getDirectorySize,
+  REBUILDABLE_DIR_NAMES,
 } from './artifacts.js';
 import {
+  discoverDefaultRoots,
   isStubDirectory,
   loadConfig,
   loadRegistry,
   makeRepoKey,
   readStubManifest,
+  type RootSpec,
   STUB_FILE_NAME,
   STUB_README_NAME,
   upsertRegistryEntry,
@@ -23,12 +27,14 @@ import {
 import { execFileAsync } from './exec.js';
 import {
   addRemote,
+  buildDehydratedRefName,
   checkoutBranch,
   clonePartialWithFallback,
   createAndPushWipSnapshot,
   deleteRemoteRef,
   inspectGitRepo,
   isGitRepository,
+  pruneWorktreeOnMain,
   pushBranchAndVerify,
   restoreWipSnapshot,
   verifyRemoteRefSha,
@@ -43,6 +49,7 @@ import {
 import type {
   DehydratePlan,
   DehydrateResult,
+  IgnoredFileEntry,
   ProjectInfo,
   RepoState,
   ScanSummary,
@@ -57,12 +64,55 @@ import type {
 } from './types.js';
 import { inspectVault, listVaults, packAndVerifyVault, restoreVault } from './vault.js';
 
+const SKIP_SCAN_DIR_NAMES = new Set([
+  'Library',
+  'Applications',
+  'Pictures',
+  'Movies',
+  'Music',
+  'Downloads',
+  'Public',
+  'OrbStack',
+]);
+
 function formatDirtySummary(staged: number, modified: number, untracked: number): string | null {
   const parts: string[] = [];
   if (staged > 0) parts.push(`${staged} staged`);
   if (modified > 0) parts.push(`${modified} modified`);
   if (untracked > 0) parts.push(`${untracked} untracked`);
   return parts.length > 0 ? parts.join(', ') : null;
+}
+
+function formatDisplayName(dirPath: string): string {
+  const base = path.basename(dirPath);
+  if (base === 'repo' || base === 'src') {
+    const parent = path.basename(path.dirname(dirPath));
+    if (parent) return `${parent}/${base}`;
+  }
+  return base;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+
+  async function worker(): Promise<void> {
+    while (nextIdx < items.length) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      results[idx] = await fn(items[idx]);
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(concurrency, Math.max(1, items.length)) }, () =>
+    worker()
+  );
+  await Promise.all(workers);
+  return results;
 }
 
 export async function resolveEffectiveRoots(overrideRoots?: string[]): Promise<string[]> {
@@ -73,16 +123,112 @@ export async function resolveEffectiveRoots(overrideRoots?: string[]): Promise<s
   if (config.roots.length > 0) {
     return config.roots;
   }
-  return [process.cwd()];
+  const defaults = await discoverDefaultRoots();
+  return defaults.map((d) => d.dir);
+}
+
+interface DiscoveredTarget {
+  fullPath: string;
+  kind: 'stub' | 'git' | 'non-git';
+}
+
+async function discoverLocalTargets(
+  rootSpecs: RootSpec[],
+  includeNonGit: boolean
+): Promise<DiscoveredTarget[]> {
+  const discovered: DiscoveredTarget[] = [];
+  const visitedDirs = new Set<string>();
+
+  async function walk(dirPath: string, depth: number, maxDepth: number): Promise<void> {
+    const resolved = path.resolve(dirPath);
+    if (visitedDirs.has(resolved)) return;
+    visitedDirs.add(resolved);
+
+    let entries;
+    try {
+      entries = await fs.readdir(resolved, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      if (entry.name.startsWith('.')) continue;
+      if (entry.name.endsWith('.app')) continue;
+      if (SKIP_SCAN_DIR_NAMES.has(entry.name) || REBUILDABLE_DIR_NAMES.has(entry.name)) continue;
+
+      const fullPath = path.join(resolved, entry.name);
+      if (visitedDirs.has(fullPath)) continue;
+
+      // Check stub first
+      const stub = await readStubManifest(fullPath);
+      if (stub && (await isStubDirectory(fullPath))) {
+        visitedDirs.add(fullPath);
+        discovered.push({ fullPath, kind: 'stub' });
+        continue;
+      }
+
+      // Check .git (directory OR file for linked worktree)
+      let hasDotGit = false;
+      try {
+        await fs.lstat(path.join(fullPath, '.git'));
+        hasDotGit = true;
+      } catch {
+        hasDotGit = false;
+      }
+
+      if (hasDotGit) {
+        visitedDirs.add(fullPath);
+        discovered.push({ fullPath, kind: 'git' });
+        continue;
+      }
+
+      if (depth === 0 && includeNonGit) {
+        discovered.push({ fullPath, kind: 'non-git' });
+      }
+
+      if (depth + 1 < maxDepth) {
+        await walk(fullPath, depth + 1, maxDepth);
+      }
+    }
+  }
+
+  for (const spec of rootSpecs) {
+    await walk(spec.dir, 0, spec.maxDepth);
+  }
+
+  return discovered;
 }
 
 export async function scanProjects(options: {
   roots?: string[];
   includeCloud?: boolean;
+  includeNonGit?: boolean;
   refreshCloud?: boolean;
+  maxDepth?: number;
   sort?: 'size' | 'name' | 'recent';
 } = {}): Promise<ScanSummary> {
-  const roots = await resolveEffectiveRoots(options.roots);
+  const config = await loadConfig();
+  let rootSpecs: RootSpec[];
+  let usingExplicitRoots = false;
+
+  if (options.roots && options.roots.length > 0) {
+    usingExplicitRoots = true;
+    rootSpecs = Array.from(new Set(options.roots.map((r) => path.resolve(r)))).map((dir) => ({
+      dir,
+      maxDepth: options.maxDepth ?? 3,
+    }));
+  } else if (config.roots.length > 0) {
+    usingExplicitRoots = true;
+    rootSpecs = config.roots.map((dir) => ({
+      dir,
+      maxDepth: options.maxDepth ?? 3,
+    }));
+  } else {
+    rootSpecs = await discoverDefaultRoots();
+  }
+
+  const includeNonGit = options.includeNonGit ?? usingExplicitRoots;
   const registry = await loadRegistry();
   const vaults = await listVaults();
   const vaultMap = new Map<string, VaultSummary>();
@@ -90,138 +236,139 @@ export async function scanProjects(options: {
     vaultMap.set(v.repoKey, v);
   }
 
-  const projects: ProjectInfo[] = [];
-  const seenRepoKeys = new Set<string>();
-  const seenPaths = new Set<string>();
+  const targets = await discoverLocalTargets(rootSpecs, includeNonGit);
 
-  for (const root of roots) {
-    let entries;
-    try {
-      entries = await fs.readdir(root, { withFileTypes: true });
-    } catch {
-      continue;
+  const localProjects = await mapWithConcurrency(targets, 8, async (target): Promise<ProjectInfo | null> => {
+    const fullPath = target.fullPath;
+    const displayName = formatDisplayName(fullPath);
+
+    if (target.kind === 'stub') {
+      const stub = await readStubManifest(fullPath);
+      if (!stub) return null;
+      const vault = vaultMap.get(stub.repoKey);
+      const snapRef = stub.dehydratedRef ?? stub.wipRef;
+      return {
+        id: stub.repoKey,
+        name: stub.name || displayName,
+        repoKey: stub.repoKey,
+        state: 'shelved',
+        isGitRepo: true,
+        isWorktree: Boolean(stub.isWorktree),
+        mainWorktreePath: stub.mainWorktreePath ?? null,
+        localPath: fullPath,
+        githubRepo: stub.githubRepo ?? null,
+        remoteUrl: stub.remoteUrl,
+        branch: stub.branch,
+        sizeBytes: 0,
+        reclaimableBytes: 0,
+        isDirty: Boolean(snapRef),
+        dirtySummary: snapRef ? 'Dehydrated snapshot saved' : null,
+        unpushedCount: 0,
+        hasVault: Boolean(vault),
+        vaultFileCount: vault?.fileCount ?? stub.vaultedFiles.length,
+        lastModifiedAt: stub.shelvedAt,
+        description: null,
+        isPrivate: null,
+        stub,
+      };
     }
 
-    for (const entry of entries) {
-      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-      if (entry.name.startsWith('.')) continue;
-
-      const fullPath = path.join(root, entry.name);
-      if (seenPaths.has(fullPath)) continue;
-      seenPaths.add(fullPath);
-
-      const stub = await readStubManifest(fullPath);
-      const isStub = stub !== null && (await isStubDirectory(fullPath));
-
-      if (isStub && stub) {
-        seenRepoKeys.add(stub.repoKey);
-        const vault = vaultMap.get(stub.repoKey);
-        projects.push({
-          id: stub.repoKey,
-          name: stub.name,
-          repoKey: stub.repoKey,
-          state: 'shelved',
-          isGitRepo: true,
-          localPath: fullPath,
-          githubRepo: stub.githubRepo ?? null,
-          remoteUrl: stub.remoteUrl,
-          branch: stub.branch,
-          sizeBytes: 0,
-          reclaimableBytes: 0,
-          isDirty: stub.wipRef !== null,
-          dirtySummary: stub.wipRef ? 'WIP snapshot saved' : null,
-          unpushedCount: 0,
-          hasVault: Boolean(vault),
-          vaultFileCount: vault?.fileCount ?? stub.vaultedFiles.length,
-          lastModifiedAt: stub.shelvedAt,
-          description: null,
-          isPrivate: null,
-          stub,
-        });
-        continue;
-      }
-
-      const isGit = await isGitRepository(fullPath);
-      if (!isGit) {
-        const repoKey = makeRepoKey({ name: entry.name, localPath: fullPath });
-        seenRepoKeys.add(repoKey);
-        const [sizeBytes, artifacts, dirStat] = await Promise.all([
-          getDirectorySize(fullPath),
-          findRebuildableArtifacts(fullPath, { isGitRepo: false }),
-          fs.stat(fullPath).catch(() => null),
-        ]);
-        const reclaimableBytes = artifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
-        const regEntry = registry.entries[repoKey];
-        const state: RepoState =
-          regEntry?.state === 'dehydrated' && reclaimableBytes === 0 ? 'dehydrated' : 'active';
-
-        projects.push({
-          id: repoKey,
-          name: entry.name,
-          repoKey,
-          state,
-          isGitRepo: false,
-          localPath: fullPath,
-          githubRepo: null,
-          remoteUrl: null,
-          branch: null,
-          sizeBytes,
-          reclaimableBytes,
-          isDirty: false,
-          dirtySummary: null,
-          unpushedCount: 0,
-          hasVault: false,
-          vaultFileCount: 0,
-          lastModifiedAt: dirStat ? dirStat.mtime.toISOString() : null,
-          description: null,
-          isPrivate: null,
-          stub: null,
-        });
-        continue;
-      }
-
-      const git = await inspectGitRepo(fullPath);
-      const repoKey = makeRepoKey({
-        githubRepo: git.githubRepo,
-        remoteUrl: git.remoteUrl,
-        name: entry.name,
-        localPath: fullPath,
-      });
-      seenRepoKeys.add(repoKey);
-
+    if (target.kind === 'non-git') {
+      const repoKey = makeRepoKey({ name: displayName, localPath: fullPath });
       const [sizeBytes, artifacts, dirStat] = await Promise.all([
         getDirectorySize(fullPath),
-        findRebuildableArtifacts(fullPath, { isGitRepo: true }),
+        findRebuildableArtifacts(fullPath, { isGitRepo: false }),
         fs.stat(fullPath).catch(() => null),
       ]);
       const reclaimableBytes = artifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
       const regEntry = registry.entries[repoKey];
       const state: RepoState =
         regEntry?.state === 'dehydrated' && reclaimableBytes === 0 ? 'dehydrated' : 'active';
-      const vault = vaultMap.get(repoKey);
 
-      projects.push({
+      return {
         id: repoKey,
-        name: entry.name,
+        name: displayName,
         repoKey,
         state,
-        isGitRepo: true,
+        isGitRepo: false,
+        isWorktree: false,
+        mainWorktreePath: null,
         localPath: fullPath,
-        githubRepo: git.githubRepo,
-        remoteUrl: git.remoteUrl,
-        branch: git.branch,
+        githubRepo: null,
+        remoteUrl: null,
+        branch: null,
         sizeBytes,
         reclaimableBytes,
-        isDirty: git.isDirty,
-        dirtySummary: formatDirtySummary(git.stagedCount, git.modifiedCount, git.untrackedCount),
-        unpushedCount: git.unpushedCount,
-        hasVault: Boolean(vault),
-        vaultFileCount: vault?.fileCount ?? 0,
+        isDirty: false,
+        dirtySummary: null,
+        unpushedCount: 0,
+        hasVault: false,
+        vaultFileCount: 0,
         lastModifiedAt: dirStat ? dirStat.mtime.toISOString() : null,
         description: null,
         isPrivate: null,
         stub: null,
-      });
+      };
+    }
+
+    const git = await inspectGitRepo(fullPath);
+    if (!git.isGitRepo) return null;
+
+    const repoKey = makeRepoKey({
+      githubRepo: git.githubRepo,
+      remoteUrl: git.remoteUrl,
+      name: displayName,
+      localPath: fullPath,
+      isWorktree: git.isWorktree,
+    });
+
+    const [sizeBytes, artifacts, dirStat] = await Promise.all([
+      getDirectorySize(fullPath),
+      findRebuildableArtifacts(fullPath, { isGitRepo: true }),
+      fs.stat(fullPath).catch(() => null),
+    ]);
+    const reclaimableBytes = artifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
+    const regEntry = registry.entries[repoKey];
+    const state: RepoState =
+      regEntry?.state === 'dehydrated' && reclaimableBytes === 0 ? 'dehydrated' : 'active';
+    const vault = vaultMap.get(repoKey);
+
+    return {
+      id: `${repoKey}::${fullPath}`,
+      name: displayName,
+      repoKey,
+      state,
+      isGitRepo: true,
+      isWorktree: git.isWorktree,
+      mainWorktreePath: git.mainWorktreePath,
+      localPath: fullPath,
+      githubRepo: git.githubRepo,
+      remoteUrl: git.remoteUrl,
+      branch: git.branch,
+      sizeBytes,
+      reclaimableBytes,
+      isDirty: git.isDirty,
+      dirtySummary: formatDirtySummary(git.stagedCount, git.modifiedCount, git.untrackedCount),
+      unpushedCount: git.unpushedCount,
+      hasVault: Boolean(vault),
+      vaultFileCount: vault?.fileCount ?? 0,
+      lastModifiedAt: dirStat ? dirStat.mtime.toISOString() : null,
+      description: null,
+      isPrivate: null,
+      stub: null,
+    };
+  });
+
+  const projects: ProjectInfo[] = [];
+  const seenRepoKeys = new Set<string>();
+  const localGithubRepos = new Set<string>();
+
+  for (const p of localProjects) {
+    if (!p) continue;
+    projects.push(p);
+    seenRepoKeys.add(p.repoKey);
+    if (p.githubRepo) {
+      localGithubRepos.add(p.githubRepo.toLowerCase());
     }
   }
 
@@ -229,21 +376,25 @@ export async function scanProjects(options: {
   for (const reg of Object.values(registry.entries)) {
     if (reg.state !== 'shelved' || seenRepoKeys.has(reg.repoKey)) continue;
     seenRepoKeys.add(reg.repoKey);
+    if (reg.githubRepo) localGithubRepos.add(reg.githubRepo.toLowerCase());
     const vault = vaultMap.get(reg.repoKey);
+    const snapRef = reg.dehydratedRef ?? reg.wipRef;
     projects.push({
       id: reg.repoKey,
       name: reg.name,
       repoKey: reg.repoKey,
       state: 'shelved',
       isGitRepo: true,
+      isWorktree: Boolean(reg.isWorktree),
+      mainWorktreePath: reg.mainWorktreePath ?? null,
       localPath: reg.localPath,
       githubRepo: reg.githubRepo,
       remoteUrl: reg.remoteUrl,
       branch: reg.branch,
       sizeBytes: 0,
       reclaimableBytes: 0,
-      isDirty: reg.wipRef !== null,
-      dirtySummary: reg.wipRef ? 'WIP snapshot saved' : null,
+      isDirty: snapRef !== null,
+      dirtySummary: snapRef ? 'Dehydrated snapshot saved' : null,
       unpushedCount: 0,
       hasVault: Boolean(vault),
       vaultFileCount: vault?.fileCount ?? 0,
@@ -263,25 +414,26 @@ export async function scanProjects(options: {
       ghUser = ghData.user;
       const ghMap = new Map<string, GitHubRepoItem>();
       for (const r of ghData.repos) {
-        ghMap.set(`gh:${r.nameWithOwner.toLowerCase()}`, r);
+        ghMap.set(r.nameWithOwner.toLowerCase(), r);
       }
 
       // Enrich existing local/shelved projects with GitHub metadata
       for (const p of projects) {
-        const match = ghMap.get(p.repoKey);
+        if (!p.githubRepo) continue;
+        const match = ghMap.get(p.githubRepo.toLowerCase());
         if (match) {
           p.description = match.description || null;
           p.isPrivate = match.isPrivate;
           if (!p.lastModifiedAt) {
             p.lastModifiedAt = match.pushedAt;
           }
-          ghMap.delete(p.repoKey);
         }
       }
 
-      // Add remaining cloud-only repos
-      for (const [repoKey, r] of ghMap.entries()) {
-        if (seenRepoKeys.has(repoKey)) continue;
+      // Add remaining cloud-only repos (no local clone or worktree)
+      for (const [ghLower, r] of ghMap.entries()) {
+        if (localGithubRepos.has(ghLower)) continue;
+        const repoKey = `gh:${ghLower}`;
         const vault = vaultMap.get(repoKey);
         projects.push({
           id: repoKey,
@@ -289,6 +441,8 @@ export async function scanProjects(options: {
           repoKey,
           state: 'cloud',
           isGitRepo: true,
+          isWorktree: false,
+          mainWorktreePath: null,
           localPath: null,
           githubRepo: r.nameWithOwner,
           remoteUrl: `${r.url}.git`,
@@ -315,7 +469,6 @@ export async function scanProjects(options: {
     if (sortMode === 'recent') {
       return (b.lastModifiedAt ?? '').localeCompare(a.lastModifiedAt ?? '');
     }
-    // Default: local size desc, then reclaimable desc, then name
     if (b.sizeBytes !== a.sizeBytes) return b.sizeBytes - a.sizeBytes;
     return a.name.localeCompare(b.name);
   });
@@ -327,9 +480,16 @@ export async function scanProjects(options: {
     dehydratedCount: projects.filter((p) => p.state === 'dehydrated').length,
     shelvedCount: projects.filter((p) => p.state === 'shelved').length,
     cloudCount: projects.filter((p) => p.state === 'cloud').length,
+    worktreeCount: projects.filter((p) => p.isWorktree).length,
   };
 
-  return { projects, totals, roots, ghAvailable, ghUser };
+  return {
+    projects,
+    totals,
+    roots: rootSpecs.map((s) => s.dir),
+    ghAvailable,
+    ghUser,
+  };
 }
 
 export async function resolveLocalProjectPath(
@@ -355,6 +515,13 @@ export async function resolveLocalProjectPath(
     }
   }
 
+  // Fallback: match against discovered projects by name
+  const scan = await scanProjects({ roots, includeCloud: false, includeNonGit: true });
+  const match = scan.projects.find(
+    (p) => p.localPath && p.name.toLowerCase() === target.toLowerCase()
+  );
+  if (match?.localPath) return match.localPath;
+
   throw new Error(`Could not find project directory "${target}".`);
 }
 
@@ -369,7 +536,7 @@ export async function planDehydrate(targetPath: string): Promise<DehydratePlan> 
   const reclaimBytes = artifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
   return {
     targetPath: resolved,
-    name: path.basename(resolved),
+    name: formatDisplayName(resolved),
     isGitRepo: isGit,
     artifacts,
     reclaimBytes,
@@ -393,16 +560,20 @@ export async function executeDehydrate(
       remoteUrl: git?.remoteUrl,
       name: plan.name,
       localPath: resolved,
+      isWorktree: git?.isWorktree,
     });
     await upsertRegistryEntry({
       repoKey,
       name: plan.name,
       state: 'dehydrated',
+      isWorktree: git?.isWorktree,
+      mainWorktreePath: git?.mainWorktreePath ?? null,
       localPath: resolved,
       remoteUrl: git?.remoteUrl ?? null,
       githubRepo: git?.githubRepo ?? null,
       branch: git?.branch ?? null,
       baseSha: git?.headSha ?? null,
+      dehydratedRef: null,
       wipRef: null,
       wipSha: null,
       updatedAt: new Date().toISOString(),
@@ -423,7 +594,7 @@ export async function planShelve(
   options: ShelveOptions = {}
 ): Promise<ShelvePlan> {
   const resolved = await resolveLocalProjectPath(target, options.roots);
-  const name = path.basename(resolved);
+  const name = formatDisplayName(resolved);
   if (await isStubDirectory(resolved)) {
     throw new Error(`"${name}" is already shelved.`);
   }
@@ -435,6 +606,7 @@ export async function planShelve(
     remoteUrl: git.remoteUrl,
     name,
     localPath: resolved,
+    isWorktree: git.isWorktree,
   });
 
   if (!git.isGitRepo) {
@@ -452,12 +624,15 @@ export async function planShelve(
       targetPath: resolved,
       name,
       isGitRepo: false,
+      isWorktree: false,
+      mainWorktreePath: null,
       repoKey,
       branch: 'main',
       headSha: null,
       remoteUrl: null,
       githubRepo: null,
       gitAction: 'create-and-push',
+      targetDehydratedRef: buildDehydratedRefName('main', resolved),
       localSizeBytes,
       reclaimableArtifacts,
       vaultCandidates: [],
@@ -472,12 +647,21 @@ export async function planShelve(
     };
   }
 
-  const [localSizeBytes, reclaimableArtifacts, ignored, oversizedFiles] = await Promise.all([
-    getDirectorySize(resolved),
-    findRebuildableArtifacts(resolved, { isGitRepo: true }),
-    classifyIgnoredFiles(resolved, config.extraVaultPatterns),
-    findOversizedFiles(resolved, maxFileBytes),
-  ]);
+  const [localSizeBytes, reclaimableArtifacts, ignored, untrackedVaults, oversizedFiles] =
+    await Promise.all([
+      getDirectorySize(resolved),
+      findRebuildableArtifacts(resolved, { isGitRepo: true }),
+      classifyIgnoredFiles(resolved, config.extraVaultPatterns),
+      findUntrackedVaultCandidates(resolved, config.extraVaultPatterns),
+      findOversizedFiles(resolved, maxFileBytes),
+    ]);
+
+  // Combine ignored + untracked vault candidates (deduped by relPath)
+  const vaultMap = new Map<string, IgnoredFileEntry>();
+  for (const item of [...ignored.vaultCandidates, ...untrackedVaults]) {
+    vaultMap.set(item.relPath, item);
+  }
+  const vaultCandidates = Array.from(vaultMap.values());
 
   const blockers: string[] = [];
   const warnings: string[] = [];
@@ -511,24 +695,32 @@ export async function planShelve(
   if (!git.remoteUrl && options.createRepo) {
     gitAction = 'create-and-push';
   } else if (git.isDirty || !git.headSha) {
-    gitAction = 'wip-snapshot';
+    gitAction = 'dehydrated-tree';
   } else if (git.unpushedCount > 0 || !git.isHeadOnRemote) {
-    gitAction = options.wipOnly ? 'wip-snapshot' : 'push-branch';
+    gitAction = options.pushBranch && !options.wipOnly ? 'push-branch' : 'dehydrated-tree';
   }
+
+  const targetDehydratedRef =
+    gitAction === 'dehydrated-tree' || gitAction === 'create-and-push'
+      ? buildDehydratedRefName(git.branch, resolved)
+      : null;
 
   return {
     targetPath: resolved,
     name,
     isGitRepo: true,
+    isWorktree: git.isWorktree,
+    mainWorktreePath: git.mainWorktreePath,
     repoKey,
     branch: git.branch,
     headSha: git.headSha,
     remoteUrl: git.remoteUrl,
     githubRepo: git.githubRepo,
     gitAction,
+    targetDehydratedRef,
     localSizeBytes,
     reclaimableArtifacts,
-    vaultCandidates: ignored.vaultCandidates,
+    vaultCandidates,
     unaccountedIgnored: ignored.unaccountedIgnored,
     oversizedFiles,
     blockers,
@@ -568,11 +760,18 @@ export async function executeShelve(
     if (!plan.isGitRepo) {
       await execFileAsync('git', ['init', '-b', 'main'], { cwd: plan.targetPath });
     }
-    const created = await createGitHubRepo(plan.name, { isPrivate: !options.isPublic });
+    const repoBaseName = path.basename(plan.targetPath);
+    const created = await createGitHubRepo(repoBaseName, { isPrivate: !options.isPublic });
     await addRemote(plan.targetPath, remoteName, created.cloneUrl);
     remoteUrl = created.cloneUrl;
     githubRepo = created.nameWithOwner;
-    repoKey = makeRepoKey({ githubRepo, remoteUrl, name: plan.name, localPath: plan.targetPath });
+    repoKey = makeRepoKey({
+      githubRepo,
+      remoteUrl,
+      name: plan.name,
+      localPath: plan.targetPath,
+      isWorktree: plan.isWorktree,
+    });
   }
 
   if (!remoteUrl) {
@@ -581,26 +780,27 @@ export async function executeShelve(
 
   // 1. Pack and verify encrypted vault BEFORE touching remote or local files
   let vaultSummary: VaultSummary | null = null;
-  if (plan.vaultCandidates.length > 0) {
-    vaultSummary = await packAndVerifyVault(
-      repoKey,
-      plan.targetPath,
-      plan.vaultCandidates.map((f) => f.relPath)
-    );
+  const vaultRelPaths = plan.vaultCandidates.map((f) => f.relPath);
+  if (vaultRelPaths.length > 0) {
+    vaultSummary = await packAndVerifyVault(repoKey, plan.targetPath, vaultRelPaths);
   }
 
   // 2. Push & verify remote SHA BEFORE deleting local files
   let wipRef: string | null = null;
   let wipSha: string | null = null;
 
-  if (plan.gitAction === 'wip-snapshot' || plan.gitAction === 'create-and-push') {
+  if (plan.gitAction === 'dehydrated-tree' || plan.gitAction === 'create-and-push') {
     const git = await inspectGitRepo(plan.targetPath);
-    if (git.isDirty || !git.headSha || options.wipOnly) {
+    if (git.isDirty || !git.headSha || !options.pushBranch || options.wipOnly) {
       const snap = await createAndPushWipSnapshot(
         plan.targetPath,
         git.remoteName ?? remoteName,
         plan.branch,
-        git.headSha
+        git.headSha,
+        {
+          excludePaths: vaultRelPaths,
+          refName: plan.targetDehydratedRef ?? undefined,
+        }
       );
       wipRef = snap.wipRef;
       wipSha = snap.wipSha;
@@ -622,32 +822,40 @@ export async function executeShelve(
         plan.headSha
       );
     } catch {
-      // Fallback to non-destructive WIP snapshot if fast-forward push fails
       const snap = await createAndPushWipSnapshot(
         plan.targetPath,
         git.remoteName ?? remoteName,
         plan.branch,
-        plan.headSha
+        plan.headSha,
+        {
+          excludePaths: vaultRelPaths,
+          refName: plan.targetDehydratedRef ?? undefined,
+        }
       );
       wipRef = snap.wipRef;
       wipSha = snap.wipSha;
     }
   } else if (plan.gitAction === 'already-synced' && plan.headSha) {
     const git = await inspectGitRepo(plan.targetPath);
-    // Double check remote actually has our commit
     const refCheck = await verifyRemoteRefSha(
       plan.targetPath,
       git.remoteName ?? remoteName,
       `refs/heads/${plan.branch}`,
       plan.headSha
-    ).then(() => true).catch(() => false);
+    )
+      .then(() => true)
+      .catch(() => false);
 
     if (!refCheck) {
       const snap = await createAndPushWipSnapshot(
         plan.targetPath,
         git.remoteName ?? remoteName,
         plan.branch,
-        plan.headSha
+        plan.headSha,
+        {
+          excludePaths: vaultRelPaths,
+          refName: plan.targetDehydratedRef ?? undefined,
+        }
       );
       wipRef = snap.wipRef;
       wipSha = snap.wipSha;
@@ -669,8 +877,11 @@ export async function executeShelve(
       githubRepo: githubRepo ?? undefined,
       branch: plan.branch,
       baseSha: plan.headSha,
+      dehydratedRef: wipRef,
       wipRef,
       wipSha,
+      isWorktree: plan.isWorktree,
+      mainWorktreePath: plan.mainWorktreePath,
       vaultedFiles: vaultSummary ? vaultSummary.files.map((f) => f.relPath) : [],
       shelvedAt: new Date().toISOString(),
       hostname: os.hostname(),
@@ -682,15 +893,23 @@ export async function executeShelve(
     await fs.rm(plan.targetPath, { recursive: true, force: true });
   }
 
+  // Prune linked worktree metadata on the main repository so branch locks are released
+  if (plan.isWorktree && plan.mainWorktreePath) {
+    await pruneWorktreeOnMain(plan.mainWorktreePath);
+  }
+
   await upsertRegistryEntry({
     repoKey,
     name: plan.name,
     state: 'shelved',
+    isWorktree: plan.isWorktree,
+    mainWorktreePath: plan.mainWorktreePath,
     localPath: plan.targetPath,
     remoteUrl,
     githubRepo,
     branch: plan.branch,
     baseSha: plan.headSha,
+    dehydratedRef: wipRef,
     wipRef,
     wipSha,
     updatedAt: new Date().toISOString(),
@@ -745,7 +964,7 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
     githubRepo = stub.githubRepo ?? null;
     branch = stub.branch;
     baseSha = stub.baseSha;
-    wipRef = stub.wipRef;
+    wipRef = stub.dehydratedRef ?? stub.wipRef;
   } else {
     // 2. Search registry by name, repoKey, or githubRepo
     const lowerTarget = target.toLowerCase();
@@ -762,7 +981,7 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
       githubRepo = regMatch.githubRepo;
       branch = regMatch.branch ?? 'main';
       baseSha = regMatch.baseSha;
-      wipRef = regMatch.wipRef;
+      wipRef = regMatch.dehydratedRef ?? regMatch.wipRef;
       if (!destPath) {
         destPath = regMatch.localPath ?? path.join(roots[0], name);
       }
@@ -789,7 +1008,6 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
     throw new Error(`Could not determine destination path for "${target}".`);
   }
 
-  // Ensure destPath is either non-existent or a stub directory
   let replacingStub = false;
   try {
     await fs.stat(destPath);
@@ -855,6 +1073,7 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
       githubRepo,
       branch,
       baseSha,
+      dehydratedRef: null,
       wipRef: null,
       wipSha: null,
       updatedAt: new Date().toISOString(),

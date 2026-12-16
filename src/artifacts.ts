@@ -271,6 +271,34 @@ export async function classifyIgnoredFiles(
   return { vaultCandidates, unaccountedIgnored };
 }
 
+export async function findUntrackedVaultCandidates(
+  repoPath: string,
+  extraVaultPatterns: string[] = []
+): Promise<IgnoredFileEntry[]> {
+  const res = await tryExecFile(
+    'git',
+    ['ls-files', '--others', '--exclude-standard', '-z'],
+    { cwd: repoPath }
+  );
+  if (!res.ok || !res.stdout) return [];
+
+  const results: IgnoredFileEntry[] = [];
+  const relPaths = res.stdout.split('\0').filter(Boolean);
+  for (const relPath of relPaths) {
+    if (!isVaultCandidatePath(relPath, extraVaultPatterns)) continue;
+    const absPath = path.join(repoPath, relPath);
+    try {
+      const stat = await fs.lstat(absPath);
+      if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= MAX_VAULT_FILE_BYTES) {
+        results.push({ relPath, absPath, sizeBytes: stat.size, isDir: false });
+      }
+    } catch {
+      // ignore transient files
+    }
+  }
+  return results;
+}
+
 export async function findOversizedFiles(
   repoPath: string,
   maxBytes: number
