@@ -69,6 +69,7 @@ export interface ProjectInfo {
   name: string;
   repoKey: string;
   state: RepoState;
+  isGitRepo: boolean;
   localPath: string | null;
   githubRepo: string | null;
   remoteUrl: string | null;
@@ -104,6 +105,7 @@ export interface ScanSummary {
 export interface DehydratePlan {
   targetPath: string;
   name: string;
+  isGitRepo: boolean;
   artifacts: ArtifactEntry[];
   reclaimBytes: number;
 }
@@ -121,6 +123,7 @@ export type ShelveGitAction = 'already-synced' | 'push-branch' | 'wip-snapshot' 
 export interface ShelvePlan {
   targetPath: string;
   name: string;
+  isGitRepo: boolean;
   repoKey: string;
   branch: string;
   headSha: string | null;
@@ -163,6 +166,7 @@ export interface WakeOptions {
   dir?: string;
   install?: boolean;
   fullClone?: boolean;
+  keepWip?: boolean;
   roots?: string[];
 }
 
@@ -172,6 +176,7 @@ export interface WakeResult {
   destPath: string;
   branch: string;
   restoredWip: boolean;
+  cleanedRemoteWip: boolean;
   restoredVaultFiles: string[];
   installedDeps: string | null;
   sizeBytes: number;

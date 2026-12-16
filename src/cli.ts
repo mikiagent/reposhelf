@@ -16,7 +16,7 @@ import { browseGitHubPath, getGhAuthUser, isGhAvailable } from './github.js';
 import { startUiServer } from './ui/server.js';
 import { deleteVault, inspectVault, isKeychainBacked, listVaults } from './vault.js';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 
 interface ParsedArgs {
   positional: string[];
@@ -87,6 +87,7 @@ ${c('bold', 'COMMON OPTIONS')}
   --public                   Use with --create-repo to create a public GitHub repo
   --install                  Auto-run package manager install after wake
   --full                     Perform a full clone instead of --filter=blob:none on wake
+  --keep-wip                 Keep temporary remote WIP branch on GitHub after wake
   --local-only               Skip GitHub cloud repo listing in status
   --refresh                  Bypass 5-minute GitHub repo cache
   --json                     Output machine-readable JSON
@@ -257,6 +258,7 @@ async function cmdWake(args: ParsedArgs): Promise<void> {
     dir: typeof args.flags.dir === 'string' ? args.flags.dir : undefined,
     install: Boolean(args.flags.install),
     fullClone: Boolean(args.flags.full),
+    keepWip: Boolean(args.flags['keep-wip']),
     roots: rootFlag,
   });
 
@@ -268,7 +270,9 @@ async function cmdWake(args: ParsedArgs): Promise<void> {
   console.log(c('green', `✓ Woke ${res.name} at ${res.destPath} (${formatBytes(res.sizeBytes)})`));
   console.log(`  Branch:   ${res.branch}`);
   if (res.restoredWip) {
-    console.log(`  WIP:      Restored uncommitted working tree`);
+    console.log(
+      `  WIP:      Restored uncommitted working tree${res.cleanedRemoteWip ? ' (cleaned temporary remote WIP ref)' : ''}`
+    );
   }
   if (res.restoredVaultFiles.length > 0) {
     console.log(`  Vault:    Restored ${res.restoredVaultFiles.join(', ')}`);
@@ -394,7 +398,8 @@ async function cmdUi(args: ParsedArgs): Promise<void> {
   if (!Number.isFinite(port) || port < 0 || port > 65535) {
     throw new Error(`Invalid port: ${args.flags.port}`);
   }
-  const server = await startUiServer({ port });
+  const rootFlag = typeof args.flags.root === 'string' ? [args.flags.root] : undefined;
+  const server = await startUiServer({ port, roots: rootFlag });
   console.log(c('green', `✓ RepoShelf dashboard running at ${server.url}`));
   console.log(c('dim', '  Bound strictly to 127.0.0.1 with per-session CSRF token. Press Ctrl+C to stop.'));
 

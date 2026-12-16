@@ -40,7 +40,7 @@ export function renderDashboardHtml(sessionToken: string): string {
       align-items: center;
       gap: 16px;
       flex-wrap: wrap;
-      margin-bottom: 24px;
+      margin-bottom: 20px;
     }
     .brand h1 {
       margin: 0;
@@ -53,6 +53,21 @@ export function renderDashboardHtml(sessionToken: string): string {
       font-size: 13px;
       color: var(--muted);
     }
+    .banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: #171d2b;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      margin-bottom: 16px;
+      font-size: 13px;
+    }
+    .banner.show { display: flex; }
+    .banner.error { border-color: rgba(248, 113, 113, 0.5); color: var(--red); }
+    .banner.ok { border-color: rgba(61, 214, 140, 0.45); color: var(--green); }
     .stats-grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
@@ -130,7 +145,7 @@ export function renderDashboardHtml(sessionToken: string): string {
       gap: 8px;
       align-items: center;
     }
-    input[type="search"], select {
+    input[type="search"], input[type="text"], select {
       background: var(--panel);
       color: var(--text);
       border: 1px solid var(--border);
@@ -139,7 +154,7 @@ export function renderDashboardHtml(sessionToken: string): string {
       font-size: 13px;
       outline: none;
     }
-    input[type="search"]:focus, select:focus {
+    input[type="search"]:focus, input[type="text"]:focus, select:focus {
       border-color: var(--accent);
     }
     .project-list {
@@ -153,7 +168,7 @@ export function renderDashboardHtml(sessionToken: string): string {
       border-radius: 10px;
       padding: 14px 16px;
       display: grid;
-      grid-template-columns: 1.6fr 120px 150px auto;
+      grid-template-columns: minmax(260px, 1fr) 120px 130px 260px;
       gap: 14px;
       align-items: center;
     }
@@ -168,6 +183,23 @@ export function renderDashboardHtml(sessionToken: string): string {
       gap: 8px;
       font-weight: 600;
       font-size: 15px;
+      flex-wrap: wrap;
+    }
+    .gh-link {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 12px;
+      font-weight: 500;
+    }
+    .gh-link:hover { color: var(--accent); }
+    .pill {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: rgba(138, 148, 168, 0.16);
+      color: var(--muted);
+      letter-spacing: 0.04em;
     }
     .project-meta {
       margin-top: 4px;
@@ -224,6 +256,13 @@ export function renderDashboardHtml(sessionToken: string): string {
       padding: 20px;
     }
     .modal h2 { margin: 0 0 12px; font-size: 18px; }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 10px 0;
+      font-size: 13px;
+    }
     pre {
       background: #080a0f;
       border: 1px solid var(--border);
@@ -233,19 +272,6 @@ export function renderDashboardHtml(sessionToken: string): string {
       font-size: 12px;
       max-height: 360px;
     }
-    .toast {
-      position: fixed;
-      bottom: 20px;
-      right: 20px;
-      background: #171d2b;
-      border: 1px solid var(--border);
-      padding: 10px 14px;
-      border-radius: 8px;
-      font-size: 13px;
-      display: none;
-      z-index: 60;
-    }
-    .toast.show { display: block; }
     .browse-entry {
       display: flex;
       justify-content: space-between;
@@ -265,9 +291,15 @@ export function renderDashboardHtml(sessionToken: string): string {
         <p id="subtitle">Loading workspace...</p>
       </div>
       <div class="controls">
+        <button id="addRootBtn">Add Root</button>
         <button id="refreshBtn">Refresh GitHub</button>
       </div>
     </header>
+
+    <div class="banner" id="banner">
+      <span id="bannerText"></span>
+      <button id="bannerClose" style="padding:3px 8px;font-size:12px;">Dismiss</button>
+    </div>
 
     <section class="stats-grid">
       <div class="stat-card">
@@ -317,8 +349,6 @@ export function renderDashboardHtml(sessionToken: string): string {
     </div>
   </div>
 
-  <div class="toast" id="toast"></div>
-
   <script>
     const TOKEN = ${escapedToken};
     let state = { data: null, filter: 'all', search: '', sort: 'size' };
@@ -331,11 +361,14 @@ export function renderDashboardHtml(sessionToken: string): string {
       return (v >= 100 || i === 0 ? v.toFixed(0) : v.toFixed(1)) + ' ' + units[i];
     }
 
-    function showToast(msg) {
-      const el = document.getElementById('toast');
-      el.textContent = msg;
-      el.classList.add('show');
-      setTimeout(() => el.classList.remove('show'), 3200);
+    function showBanner(msg, type = 'ok') {
+      const el = document.getElementById('banner');
+      el.className = 'banner show ' + type;
+      document.getElementById('bannerText').textContent = msg;
+    }
+
+    function hideBanner() {
+      document.getElementById('banner').className = 'banner';
     }
 
     function esc(str) {
@@ -372,6 +405,7 @@ export function renderDashboardHtml(sessionToken: string): string {
       for (const b of buttons) {
         const btn = document.createElement('button');
         btn.textContent = b.label;
+        if (b.id) btn.id = b.id;
         if (b.className) btn.className = b.className;
         btn.disabled = Boolean(b.disabled);
         btn.onclick = b.onClick;
@@ -384,61 +418,144 @@ export function renderDashboardHtml(sessionToken: string): string {
       document.getElementById('modalBackdrop').classList.remove('open');
     }
 
-    async function handleDehydrate(p) {
+    async function handleAddRoot() {
+      const html =
+        '<p style="color:var(--muted);font-size:13px;">Add a local folder containing your coding projects:</p>' +
+        '<input type="text" id="newRootInput" placeholder="/Users/you/Documents/projects" style="width:100%;" />';
+      openModal('Add Workspace Root', html, [
+        { label: 'Cancel', onClick: closeModal },
+        {
+          label: 'Add Root',
+          className: 'primary',
+          onClick: async () => {
+            const dir = document.getElementById('newRootInput').value.trim();
+            if (!dir) return;
+            try {
+              await apiPost('/api/roots', { dir });
+              closeModal();
+              showBanner('Added workspace root: ' + dir, 'ok');
+              await loadProjects();
+            } catch (err) {
+              showBanner('Add root failed: ' + err.message, 'error');
+            }
+          }
+        }
+      ]);
+    }
+
+    async function handleDehydrate(p, btn) {
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Dehydrating…';
       try {
         const res = await apiPost('/api/dehydrate', { target: p.localPath });
-        showToast('Dehydrated ' + p.name + ' (' + fmtBytes(res.reclaimedBytes) + ' freed)');
+        showBanner('Dehydrated ' + p.name + ' (' + fmtBytes(res.reclaimedBytes) + ' freed)', 'ok');
         await loadProjects();
       } catch (err) {
-        showToast('Error: ' + err.message);
+        showBanner('Dehydrate failed: ' + err.message, 'error');
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    }
+
+    async function renderShelveModal(p, opts = { createRepo: false, force: false }) {
+      const plan = await apiPost('/api/shelve/plan', {
+        target: p.localPath,
+        createRepo: opts.createRepo,
+        force: opts.force
+      });
+
+      const ignoredHtml = plan.unaccountedIgnored.length
+        ? '<p style="font-size:12px;color:var(--muted)"><strong>Unaccounted ignored:</strong> ' +
+          plan.unaccountedIgnored.slice(0, 6).map(f => esc(f.relPath) + ' (' + fmtBytes(f.sizeBytes) + ')').join(', ') +
+          '</p>'
+        : '';
+
+      const oversizedHtml = plan.oversizedFiles.length
+        ? '<p style="font-size:12px;color:var(--red)"><strong>Oversized files:</strong> ' +
+          plan.oversizedFiles.map(f => esc(f.relPath) + ' (' + fmtBytes(f.sizeBytes) + ')').join(', ') +
+          '</p>'
+        : '';
+
+      const blockersHtml = plan.blockers.length
+        ? '<p style="color:var(--red);font-size:13px;"><strong>Blockers:</strong><br>' + plan.blockers.map(esc).join('<br>') + '</p>'
+        : '';
+
+      const createRepoOpt = (!plan.remoteUrl || !plan.isGitRepo)
+        ? '<label class="check-row"><input type="checkbox" id="optCreateRepo" ' + (opts.createRepo ? 'checked' : '') + ' /> Initialize Git &amp; create a private GitHub repo</label>'
+        : '';
+
+      const forceOpt = plan.unaccountedIgnored.length > 0
+        ? '<label class="check-row"><input type="checkbox" id="optForce" ' + (opts.force ? 'checked' : '') + ' /> Force discard unaccounted ignored files</label>'
+        : '';
+
+      const body =
+        '<p><strong>Project:</strong> ' + esc(plan.name) + ' (' + fmtBytes(plan.localSizeBytes) + ')</p>' +
+        '<p><strong>Git Action:</strong> ' + esc(plan.gitAction) + ' on branch <code>' + esc(plan.branch) + '</code></p>' +
+        '<p><strong>Vault Secrets:</strong> ' + (plan.vaultCandidates.length ? plan.vaultCandidates.map(f => esc(f.relPath)).join(', ') : 'none') + '</p>' +
+        '<p><strong>Stub:</strong> ' + (plan.willCreateStub ? 'Leave .reposhelf.json stub' : 'Remove folder completely') + '</p>' +
+        ignoredHtml + oversizedHtml + createRepoOpt + forceOpt + blockersHtml;
+
+      openModal('Shelve ' + p.name, body, [
+        { label: 'Cancel', onClick: closeModal },
+        {
+          label: 'Confirm Shelve',
+          id: 'confirmShelveBtn',
+          className: 'warn',
+          disabled: !plan.canProceed,
+          onClick: async () => {
+            const confirmBtn = document.getElementById('confirmShelveBtn');
+            confirmBtn.disabled = true;
+            confirmBtn.textContent = 'Shelving…';
+            try {
+              const res = await apiPost('/api/shelve', {
+                target: p.localPath,
+                createRepo: opts.createRepo,
+                force: opts.force
+              });
+              closeModal();
+              showBanner('Shelved ' + p.name + ' (' + fmtBytes(res.freedBytes) + ' freed)', 'ok');
+              await loadProjects();
+            } catch (err) {
+              closeModal();
+              showBanner('Shelve failed: ' + err.message, 'error');
+            }
+          }
+        }
+      ]);
+
+      const crEl = document.getElementById('optCreateRepo');
+      if (crEl) {
+        crEl.onchange = () => renderShelveModal(p, { ...opts, createRepo: crEl.checked });
+      }
+      const forceEl = document.getElementById('optForce');
+      if (forceEl) {
+        forceEl.onchange = () => renderShelveModal(p, { ...opts, force: forceEl.checked });
       }
     }
 
     async function handleShelve(p) {
       try {
-        const plan = await apiPost('/api/shelve/plan', { target: p.localPath });
-        const blockersHtml = plan.blockers.length
-          ? '<p style="color:var(--red)"><strong>Blockers:</strong><br>' + plan.blockers.map(esc).join('<br>') + '</p>'
-          : '';
-        const body =
-          '<p><strong>Project:</strong> ' + esc(plan.name) + ' (' + fmtBytes(plan.localSizeBytes) + ')</p>' +
-          '<p><strong>Git Action:</strong> ' + esc(plan.gitAction) + ' on branch <code>' + esc(plan.branch) + '</code></p>' +
-          '<p><strong>Vault Secrets:</strong> ' + (plan.vaultCandidates.length ? plan.vaultCandidates.map(f => esc(f.relPath)).join(', ') : 'none') + '</p>' +
-          '<p><strong>Stub:</strong> ' + (plan.willCreateStub ? 'Leave .reposhelf.json stub' : 'Remove folder completely') + '</p>' +
-          blockersHtml;
-
-        openModal('Shelve ' + p.name, body, [
-          { label: 'Cancel', onClick: closeModal },
-          {
-            label: 'Confirm Shelve',
-            className: 'warn',
-            disabled: !plan.canProceed,
-            onClick: async () => {
-              closeModal();
-              try {
-                const res = await apiPost('/api/shelve', { target: p.localPath });
-                showToast('Shelved ' + p.name + ' (' + fmtBytes(res.freedBytes) + ' freed)');
-                await loadProjects();
-              } catch (err) {
-                showToast('Shelve failed: ' + err.message);
-              }
-            }
-          }
-        ]);
+        await renderShelveModal(p, { createRepo: false, force: false });
       } catch (err) {
-        showToast('Error: ' + err.message);
+        showBanner('Shelve plan error: ' + err.message, 'error');
       }
     }
 
-    async function handleWake(p) {
+    async function handleWake(p, btn) {
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Waking…';
       try {
-        showToast('Waking ' + p.name + '...');
+        showBanner('Waking ' + p.name + '...', 'ok');
         const target = p.localPath || p.githubRepo || p.name;
         const res = await apiPost('/api/wake', { target });
-        showToast('Woke ' + res.name + ' at ' + res.destPath);
+        showBanner('Woke ' + res.name + ' at ' + res.destPath, 'ok');
         await loadProjects();
       } catch (err) {
-        showToast('Wake failed: ' + err.message);
+        showBanner('Wake failed: ' + err.message, 'error');
+        btn.disabled = false;
+        btn.textContent = orig;
       }
     }
 
@@ -452,14 +569,17 @@ export function renderDashboardHtml(sessionToken: string): string {
           const parent = subpath.includes('/') ? subpath.split('/').slice(0, -1).join('/') : '';
           let html = '<p style="color:var(--muted);font-size:12px;">' + esc(repo + '/' + subpath) + '</p>';
           if (subpath) {
-            html += '<div class="browse-entry" onclick="window.__peek(' + JSON.stringify(repo) + ',' + JSON.stringify(parent) + ')">📁 ..</div>';
+            html += '<div class="browse-entry" data-repo="' + esc(repo) + '" data-path="' + esc(parent) + '">📁 ..</div>';
           }
           for (const e of data.entries) {
             const icon = e.type === 'dir' ? '📁' : '📄';
             const size = e.type === 'dir' ? '' : '<span style="color:var(--muted)">' + fmtBytes(e.size) + '</span>';
-            html += '<div class="browse-entry" onclick="window.__peek(' + JSON.stringify(repo) + ',' + JSON.stringify(e.path) + ')"><span>' + icon + ' ' + esc(e.name) + '</span>' + size + '</div>';
+            html += '<div class="browse-entry" data-repo="' + esc(repo) + '" data-path="' + esc(e.path) + '"><span>' + icon + ' ' + esc(e.name) + '</span>' + size + '</div>';
           }
           openModal('Peek: ' + repo, html, [{ label: 'Close', onClick: closeModal }]);
+          document.querySelectorAll('#modalBody .browse-entry').forEach((el) => {
+            el.addEventListener('click', () => handlePeek(el.dataset.repo, el.dataset.path));
+          });
         } else {
           const parent = subpath.includes('/') ? subpath.split('/').slice(0, -1).join('/') : '';
           const html = '<p style="color:var(--muted);font-size:12px;">' + esc(repo + '/' + data.path) + ' (' + fmtBytes(data.size) + ')</p><pre>' + esc(data.content) + '</pre>';
@@ -469,7 +589,7 @@ export function renderDashboardHtml(sessionToken: string): string {
           ]);
         }
       } catch (err) {
-        showToast('Peek error: ' + err.message);
+        showBanner('Peek error: ' + err.message, 'error');
       }
     }
     window.__peek = handlePeek;
@@ -510,10 +630,15 @@ export function renderDashboardHtml(sessionToken: string): string {
         if (p.dirtySummary) metaParts.push('⚠ ' + p.dirtySummary);
         if (p.hasVault) metaParts.push('🔐 ' + p.vaultFileCount + ' vaulted');
 
+        const ghLinkHtml = p.githubRepo
+          ? '<a class="gh-link" href="https://github.com/' + esc(p.githubRepo) + '" target="_blank" rel="noreferrer">↗</a>'
+          : '';
+        const noGitPill = !p.isGitRepo ? '<span class="pill">NO GIT</span>' : '';
+
         row.innerHTML =
           '<div>' +
-            '<div class="project-title">' + esc(p.name) + '</div>' +
-            '<div class="project-meta">' + esc(metaParts.join(' · ') || 'local-only') + '</div>' +
+            '<div class="project-title">' + esc(p.name) + noGitPill + ghLinkHtml + '</div>' +
+            '<div class="project-meta">' + esc(metaParts.join(' · ') || 'local folder') + '</div>' +
           '</div>' +
           '<div><span class="badge ' + p.state + '">' + p.state + '</span></div>' +
           '<div class="size-col">' +
@@ -526,7 +651,7 @@ export function renderDashboardHtml(sessionToken: string): string {
         if (p.localPath && p.reclaimableBytes > 0 && p.state !== 'shelved') {
           const btn = document.createElement('button');
           btn.textContent = 'Dehydrate';
-          btn.onclick = () => handleDehydrate(p);
+          btn.onclick = () => handleDehydrate(p, btn);
           actions.appendChild(btn);
         }
         if (p.localPath && (p.state === 'active' || p.state === 'dehydrated')) {
@@ -540,7 +665,7 @@ export function renderDashboardHtml(sessionToken: string): string {
           const btn = document.createElement('button');
           btn.className = 'primary';
           btn.textContent = 'Wake';
-          btn.onclick = () => handleWake(p);
+          btn.onclick = () => handleWake(p, btn);
           actions.appendChild(btn);
         }
         if (p.githubRepo) {
@@ -571,6 +696,8 @@ export function renderDashboardHtml(sessionToken: string): string {
       loadProjects();
     });
     document.getElementById('refreshBtn').addEventListener('click', () => loadProjects(true));
+    document.getElementById('addRootBtn').addEventListener('click', handleAddRoot);
+    document.getElementById('bannerClose').addEventListener('click', hideBanner);
     document.getElementById('modalBackdrop').addEventListener('click', (e) => {
       if (e.target.id === 'modalBackdrop') closeModal();
     });

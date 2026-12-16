@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { URL } from 'node:url';
+import { addWorkspaceRoot } from '../config.js';
 import {
   executeDehydrate,
   executeShelve,
@@ -59,6 +60,7 @@ function isLocalhostHost(hostHeader: string | undefined): boolean {
 export async function startUiServer(options: UiServerOptions = {}): Promise<UiServerHandle> {
   const sessionToken = crypto.randomBytes(32).toString('hex');
   const requestedPort = options.port ?? 4747;
+  let activeRoots = options.roots ? [...options.roots] : undefined;
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -85,7 +87,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
         const sortParam = url.searchParams.get('sort');
         const sort = sortParam === 'name' || sortParam === 'recent' ? sortParam : 'size';
         const summary = await scanProjects({
-          roots: options.roots,
+          roots: activeRoots,
           includeCloud: options.includeCloud,
           refreshCloud,
           sort,
@@ -122,6 +124,18 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
 
         const body = await readJsonBody(req);
 
+        if (url.pathname === '/api/roots') {
+          const dir = String(body.dir ?? '').trim();
+          if (!dir) {
+            sendJson(res, 400, { error: 'Missing dir' });
+            return;
+          }
+          const updated = await addWorkspaceRoot(dir);
+          activeRoots = updated.roots;
+          sendJson(res, 200, { roots: updated.roots });
+          return;
+        }
+
         if (url.pathname === '/api/dehydrate') {
           const target = String(body.target ?? '');
           if (!target) {
@@ -130,7 +144,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
           }
           const result = await executeDehydrate(target, {
             dryRun: Boolean(body.dryRun),
-            roots: options.roots,
+            roots: activeRoots,
           });
           sendJson(res, 200, result);
           return;
@@ -146,7 +160,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
             createRepo: Boolean(body.createRepo),
             noStub: Boolean(body.noStub),
             force: Boolean(body.force),
-            roots: options.roots,
+            roots: activeRoots,
           });
           sendJson(res, 200, plan);
           return;
@@ -162,7 +176,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
             force: Boolean(body.force),
             createRepo: Boolean(body.createRepo),
             noStub: Boolean(body.noStub),
-            roots: options.roots,
+            roots: activeRoots,
           });
           sendJson(res, 200, result);
           return;
@@ -177,7 +191,7 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
           const result = await executeWake(target, {
             install: Boolean(body.install),
             fullClone: Boolean(body.full),
-            roots: options.roots,
+            roots: activeRoots,
           });
           sendJson(res, 200, result);
           return;

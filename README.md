@@ -22,6 +22,8 @@ RepoShelf is designed around strict data-loss prevention:
 - **Encrypted local vault** — `.env*`, `.dev.vars`, `.npmrc`, etc. are compressed, encrypted with AES-256-GCM (master key stored in macOS Keychain or `0600` key file), and verified by SHA-256 round-trip before local deletion.
 - **Never deletes tracked directories** during `dehydrate` — checks `git ls-files` on every candidate artifact folder.
 - **Atomic `wake`** — clones into a sibling staging directory first, restores WIP + `.env`, and only replaces the stub once everything succeeds.
+- **Auto-clean temporary WIP refs** — once `wake` verifies the restored working tree, it automatically deletes the temporary `refs/heads/reposhelf/wip/...` branch on GitHub (pass `--keep-wip` to retain it).
+- **Non-Git folder support** — scans non-Git project folders too, safely dehydrates unambiguous dependency caches (`node_modules`, `.venv`, `target/` next to `Cargo.toml`), and can initialize Git + push to a new private GitHub repo with `shelve --create-repo`.
 
 ## Quick Start
 

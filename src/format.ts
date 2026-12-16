@@ -92,7 +92,11 @@ export function renderProjectTable(projects: ProjectInfo[]): string {
     const localStr = p.sizeBytes > 0 ? formatBytes(p.sizeBytes) : '—';
     const bloatStr = p.reclaimableBytes > 0 ? formatBytes(p.reclaimableBytes) : '—';
     const statusParts: string[] = [];
-    if (p.branch) statusParts.push(p.branch);
+    if (!p.isGitRepo) {
+      statusParts.push('no-git');
+    } else if (p.branch) {
+      statusParts.push(p.branch);
+    }
     if (p.dirtySummary) statusParts.push(`*${p.dirtySummary}`);
     if (p.unpushedCount > 0) statusParts.push(`↑${p.unpushedCount}`);
     if (p.hasVault) statusParts.push(`vault:${p.vaultFileCount}`);

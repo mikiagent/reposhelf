@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
-import { executeDehydrate, executeShelve, executeWake } from '../src/engine.js';
+import { executeDehydrate, executeShelve, executeWake, scanProjects } from '../src/engine.js';
 import { execFileAsync } from '../src/exec.js';
 import { startUiServer } from '../src/ui/server.js';
 import { inspectVault, packAndVerifyVault, restoreVault } from '../src/vault.js';
@@ -127,10 +127,14 @@ test('3. lossless shelve + wake restores dirty tree, deleted file, untracked fil
   const lsRemote = await execFileAsync('git', ['ls-remote', bareDir, shelveRes.wipRef!]);
   assert.ok(lsRemote.stdout.includes(shelveRes.wipSha!));
 
-  // Wake project
+  // Wake project (auto-cleans temporary remote WIP ref by default)
   const wakeRes = await executeWake(repoDir);
   assert.equal(wakeRes.restoredWip, true);
+  assert.equal(wakeRes.cleanedRemoteWip, true);
   assert.deepEqual(wakeRes.restoredVaultFiles, ['.env']);
+
+  const afterWakeRemote = await execFileAsync('git', ['ls-remote', bareDir, shelveRes.wipRef!]);
+  assert.equal(afterWakeRemote.stdout.trim(), '');
 
   const restoredBaseSha = await git(repoDir, ['rev-parse', 'HEAD']);
   assert.equal(restoredBaseSha, baseSha);
@@ -223,4 +227,31 @@ test('5. local UI server enforces CSRF token and serves project API', async () =
   } finally {
     await server.close();
   }
+});
+
+test('6. non-git folder scanning and safe dehydrate removes node_modules & Cargo target but preserves dist', async () => {
+  const nonGitDir = path.join(tempRoot, 'non-git-project');
+  const nmDir = path.join(nonGitDir, 'node_modules', 'pkg');
+  const cargoTargetDir = path.join(nonGitDir, 'target', 'debug');
+  const distDir = path.join(nonGitDir, 'dist');
+
+  await fs.mkdir(nmDir, { recursive: true });
+  await fs.mkdir(cargoTargetDir, { recursive: true });
+  await fs.mkdir(distDir, { recursive: true });
+  await fs.writeFile(path.join(nonGitDir, 'Cargo.toml'), '[package]\nname = "demo"\n');
+  await fs.writeFile(path.join(nmDir, 'a.js'), 'x'.repeat(2048));
+  await fs.writeFile(path.join(cargoTargetDir, 'bin'), 'y'.repeat(2048));
+  await fs.writeFile(path.join(distDir, 'important.txt'), 'keep me');
+
+  const scan = await scanProjects({ roots: [tempRoot], includeCloud: false });
+  const found = scan.projects.find((p) => p.name === 'non-git-project');
+  assert.ok(found);
+  assert.equal(found.isGitRepo, false);
+  assert.ok(found.reclaimableBytes >= 4096);
+
+  const res = await executeDehydrate(nonGitDir);
+  assert.equal(res.removedArtifacts.length, 2);
+  await assert.rejects(() => fs.stat(path.join(nonGitDir, 'node_modules')));
+  await assert.rejects(() => fs.stat(path.join(nonGitDir, 'target')));
+  assert.equal(await fs.readFile(path.join(distDir, 'important.txt'), 'utf8'), 'keep me');
 });

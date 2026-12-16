@@ -33,11 +33,40 @@ export const REBUILDABLE_DIR_NAMES = new Set([
   'out',
 ]);
 
+const NON_GIT_REBUILDABLE_DIR_NAMES = new Set([
+  'node_modules',
+  '.venv',
+  'venv',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.next',
+  '.nuxt',
+  '.turbo',
+  '.parcel-cache',
+  '.vite',
+  'Pods',
+]);
+
 const SAFE_JUNK_BASENAMES = new Set(['.DS_Store', 'Thumbs.db', '.eslintcache']);
 const EXCLUDED_ENV_EXAMPLES = new Set(['.env.example', '.env.sample', '.env.template', '.env.schema']);
 const MAX_VAULT_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
 
 export async function getDirectorySize(targetPath: string): Promise<number> {
+  if (process.platform !== 'win32') {
+    const du = await tryExecFile('du', ['-sk', targetPath], { timeoutMs: 30_000 });
+    if (du.ok && du.stdout.trim()) {
+      const kb = Number.parseInt(du.stdout.trim().split(/\s+/)[0] ?? '', 10);
+      if (Number.isFinite(kb) && kb >= 0) {
+        return kb * 1024;
+      }
+    }
+  }
+  return getDirectorySizeFallback(targetPath);
+}
+
+async function getDirectorySizeFallback(targetPath: string): Promise<number> {
   try {
     const stat = await fs.lstat(targetPath);
     if (stat.isSymbolicLink()) {
@@ -54,7 +83,7 @@ export async function getDirectorySize(targetPath: string): Promise<number> {
         continue;
       }
       if (entry.isDirectory()) {
-        total += await getDirectorySize(childPath);
+        total += await getDirectorySizeFallback(childPath);
       } else if (entry.isFile()) {
         try {
           const childStat = await fs.lstat(childPath);
@@ -79,7 +108,11 @@ export async function hasTrackedFiles(repoPath: string, relPath: string): Promis
   return res.stdout.trim().length > 0;
 }
 
-export async function findRebuildableArtifacts(repoPath: string): Promise<ArtifactEntry[]> {
+export async function findRebuildableArtifacts(
+  repoPath: string,
+  options: { isGitRepo?: boolean } = {}
+): Promise<ArtifactEntry[]> {
+  const isGitRepo = options.isGitRepo ?? true;
   const results: ArtifactEntry[] = [];
 
   async function walk(currentDir: string, relPrefix: string, depth: number): Promise<void> {
@@ -98,12 +131,29 @@ export async function findRebuildableArtifacts(repoPath: string): Promise<Artifa
       const relPath = relPrefix ? path.posix.join(relPrefix, entry.name) : entry.name;
       const absPath = path.join(currentDir, entry.name);
 
-      if (REBUILDABLE_DIR_NAMES.has(entry.name)) {
-        const tracked = await hasTrackedFiles(repoPath, relPath);
-        if (!tracked) {
+      if (isGitRepo) {
+        if (REBUILDABLE_DIR_NAMES.has(entry.name)) {
+          const tracked = await hasTrackedFiles(repoPath, relPath);
+          if (!tracked) {
+            const sizeBytes = await getDirectorySize(absPath);
+            results.push({ relPath, absPath, sizeBytes });
+            continue; // do not descend into a directory we already mark for deletion
+          }
+        }
+      } else {
+        let isUnambiguousNonGitArtifact = NON_GIT_REBUILDABLE_DIR_NAMES.has(entry.name);
+        if (!isUnambiguousNonGitArtifact && entry.name === 'target') {
+          try {
+            await fs.access(path.join(currentDir, 'Cargo.toml'));
+            isUnambiguousNonGitArtifact = true;
+          } catch {
+            isUnambiguousNonGitArtifact = false;
+          }
+        }
+        if (isUnambiguousNonGitArtifact) {
           const sizeBytes = await getDirectorySize(absPath);
           results.push({ relPath, absPath, sizeBytes });
-          continue; // do not descend into a directory we already mark for deletion
+          continue;
         }
       }
 

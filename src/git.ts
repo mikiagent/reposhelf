@@ -253,3 +253,12 @@ export async function checkoutBranch(repoPath: string, branch: string, baseSha: 
     await execFileAsync('git', ['checkout', '-B', branch, baseSha], { cwd: repoPath });
   }
 }
+
+export async function deleteRemoteRef(
+  repoPath: string,
+  remote: string,
+  ref: string
+): Promise<boolean> {
+  const res = await tryExecFile('git', ['push', remote, '--delete', ref], { cwd: repoPath });
+  return res.ok;
+}

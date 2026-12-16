@@ -26,6 +26,7 @@ import {
   checkoutBranch,
   clonePartialWithFallback,
   createAndPushWipSnapshot,
+  deleteRemoteRef,
   inspectGitRepo,
   isGitRepository,
   pushBranchAndVerify,
@@ -120,6 +121,7 @@ export async function scanProjects(options: {
           name: stub.name,
           repoKey: stub.repoKey,
           state: 'shelved',
+          isGitRepo: true,
           localPath: fullPath,
           githubRepo: stub.githubRepo ?? null,
           remoteUrl: stub.remoteUrl,
@@ -140,7 +142,43 @@ export async function scanProjects(options: {
       }
 
       const isGit = await isGitRepository(fullPath);
-      if (!isGit) continue;
+      if (!isGit) {
+        const repoKey = makeRepoKey({ name: entry.name, localPath: fullPath });
+        seenRepoKeys.add(repoKey);
+        const [sizeBytes, artifacts, dirStat] = await Promise.all([
+          getDirectorySize(fullPath),
+          findRebuildableArtifacts(fullPath, { isGitRepo: false }),
+          fs.stat(fullPath).catch(() => null),
+        ]);
+        const reclaimableBytes = artifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
+        const regEntry = registry.entries[repoKey];
+        const state: RepoState =
+          regEntry?.state === 'dehydrated' && reclaimableBytes === 0 ? 'dehydrated' : 'active';
+
+        projects.push({
+          id: repoKey,
+          name: entry.name,
+          repoKey,
+          state,
+          isGitRepo: false,
+          localPath: fullPath,
+          githubRepo: null,
+          remoteUrl: null,
+          branch: null,
+          sizeBytes,
+          reclaimableBytes,
+          isDirty: false,
+          dirtySummary: null,
+          unpushedCount: 0,
+          hasVault: false,
+          vaultFileCount: 0,
+          lastModifiedAt: dirStat ? dirStat.mtime.toISOString() : null,
+          description: null,
+          isPrivate: null,
+          stub: null,
+        });
+        continue;
+      }
 
       const git = await inspectGitRepo(fullPath);
       const repoKey = makeRepoKey({
@@ -153,7 +191,7 @@ export async function scanProjects(options: {
 
       const [sizeBytes, artifacts, dirStat] = await Promise.all([
         getDirectorySize(fullPath),
-        findRebuildableArtifacts(fullPath),
+        findRebuildableArtifacts(fullPath, { isGitRepo: true }),
         fs.stat(fullPath).catch(() => null),
       ]);
       const reclaimableBytes = artifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
@@ -167,6 +205,7 @@ export async function scanProjects(options: {
         name: entry.name,
         repoKey,
         state,
+        isGitRepo: true,
         localPath: fullPath,
         githubRepo: git.githubRepo,
         remoteUrl: git.remoteUrl,
@@ -196,6 +235,7 @@ export async function scanProjects(options: {
       name: reg.name,
       repoKey: reg.repoKey,
       state: 'shelved',
+      isGitRepo: true,
       localPath: reg.localPath,
       githubRepo: reg.githubRepo,
       remoteUrl: reg.remoteUrl,
@@ -248,6 +288,7 @@ export async function scanProjects(options: {
           name: r.name,
           repoKey,
           state: 'cloud',
+          isGitRepo: true,
           localPath: null,
           githubRepo: r.nameWithOwner,
           remoteUrl: `${r.url}.git`,
@@ -319,15 +360,17 @@ export async function resolveLocalProjectPath(
 
 export async function planDehydrate(targetPath: string): Promise<DehydratePlan> {
   const resolved = path.resolve(targetPath);
-  const isGit = await isGitRepository(resolved);
-  if (!isGit) {
-    throw new Error(`Not a Git repository: ${resolved}`);
+  const stat = await fs.stat(resolved).catch(() => null);
+  if (!stat || !stat.isDirectory()) {
+    throw new Error(`Not a directory: ${resolved}`);
   }
-  const artifacts = await findRebuildableArtifacts(resolved);
+  const isGit = await isGitRepository(resolved);
+  const artifacts = await findRebuildableArtifacts(resolved, { isGitRepo: isGit });
   const reclaimBytes = artifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
   return {
     targetPath: resolved,
     name: path.basename(resolved),
+    isGitRepo: isGit,
     artifacts,
     reclaimBytes,
   };
@@ -344,10 +387,10 @@ export async function executeDehydrate(
     for (const artifact of plan.artifacts) {
       await fs.rm(artifact.absPath, { recursive: true, force: true });
     }
-    const git = await inspectGitRepo(resolved);
+    const git = plan.isGitRepo ? await inspectGitRepo(resolved) : null;
     const repoKey = makeRepoKey({
-      githubRepo: git.githubRepo,
-      remoteUrl: git.remoteUrl,
+      githubRepo: git?.githubRepo,
+      remoteUrl: git?.remoteUrl,
       name: plan.name,
       localPath: resolved,
     });
@@ -356,10 +399,10 @@ export async function executeDehydrate(
       name: plan.name,
       state: 'dehydrated',
       localPath: resolved,
-      remoteUrl: git.remoteUrl,
-      githubRepo: git.githubRepo,
-      branch: git.branch,
-      baseSha: git.headSha,
+      remoteUrl: git?.remoteUrl ?? null,
+      githubRepo: git?.githubRepo ?? null,
+      branch: git?.branch ?? null,
+      baseSha: git?.headSha ?? null,
       wipRef: null,
       wipSha: null,
       updatedAt: new Date().toISOString(),
@@ -385,10 +428,6 @@ export async function planShelve(
     throw new Error(`"${name}" is already shelved.`);
   }
   const git = await inspectGitRepo(resolved);
-  if (!git.isGitRepo) {
-    throw new Error(`Not a Git repository: ${resolved}`);
-  }
-
   const config = await loadConfig();
   const maxFileBytes = (options.maxFileSizeMb ?? config.maxFileSizeMb) * 1024 * 1024;
   const repoKey = makeRepoKey({
@@ -398,9 +437,44 @@ export async function planShelve(
     localPath: resolved,
   });
 
+  if (!git.isGitRepo) {
+    const [localSizeBytes, reclaimableArtifacts] = await Promise.all([
+      getDirectorySize(resolved),
+      findRebuildableArtifacts(resolved, { isGitRepo: false }),
+    ]);
+    const blockers: string[] = [];
+    if (!options.createRepo) {
+      blockers.push(
+        'Not a Git repository. Pass --create-repo to initialize Git and push to a new private GitHub repo.'
+      );
+    }
+    return {
+      targetPath: resolved,
+      name,
+      isGitRepo: false,
+      repoKey,
+      branch: 'main',
+      headSha: null,
+      remoteUrl: null,
+      githubRepo: null,
+      gitAction: 'create-and-push',
+      localSizeBytes,
+      reclaimableArtifacts,
+      vaultCandidates: [],
+      unaccountedIgnored: [],
+      oversizedFiles: [],
+      blockers,
+      warnings: options.createRepo
+        ? ['Will run `git init -b main` and create a GitHub repository before shelving.']
+        : [],
+      canProceed: blockers.length === 0,
+      willCreateStub: options.noStub ? false : config.defaultStub,
+    };
+  }
+
   const [localSizeBytes, reclaimableArtifacts, ignored, oversizedFiles] = await Promise.all([
     getDirectorySize(resolved),
-    findRebuildableArtifacts(resolved),
+    findRebuildableArtifacts(resolved, { isGitRepo: true }),
     classifyIgnoredFiles(resolved, config.extraVaultPatterns),
     findOversizedFiles(resolved, maxFileBytes),
   ]);
@@ -445,6 +519,7 @@ export async function planShelve(
   return {
     targetPath: resolved,
     name,
+    isGitRepo: true,
     repoKey,
     branch: git.branch,
     headSha: git.headSha,
@@ -490,6 +565,9 @@ export async function executeShelve(
   const remoteName = 'origin';
 
   if (plan.gitAction === 'create-and-push') {
+    if (!plan.isGitRepo) {
+      await execFileAsync('git', ['init', '-b', 'main'], { cwd: plan.targetPath });
+    }
     const created = await createGitHubRepo(plan.name, { isPrivate: !options.isPublic });
     await addRemote(plan.targetPath, remoteName, created.cloneUrl);
     remoteUrl = created.cloneUrl;
@@ -753,6 +831,11 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
     }
     await fs.rename(stagingDir, destPath);
 
+    let cleanedRemoteWip = false;
+    if (restoredWip && wipRef && !options.keepWip) {
+      cleanedRemoteWip = await deleteRemoteRef(destPath, 'origin', wipRef);
+    }
+
     let installedDeps: string | null = null;
     if (options.install) {
       const installCmd = await detectInstallCommand(destPath);
@@ -783,6 +866,7 @@ export async function executeWake(target: string, options: WakeOptions = {}): Pr
       destPath,
       branch,
       restoredWip,
+      cleanedRemoteWip,
       restoredVaultFiles,
       installedDeps,
       sizeBytes,
