@@ -137,6 +137,8 @@ export interface DehydrateResult {
 
 export type ShelveGitAction = 'already-synced' | 'dehydrated-tree' | 'push-branch' | 'create-and-push';
 
+export type ShelveBlockerKind = 'no-remote' | 'oversized' | 'unaccounted-ignored' | 'other';
+
 export interface ShelvePlan {
   targetPath: string;
   name: string;
@@ -156,6 +158,7 @@ export interface ShelvePlan {
   unaccountedIgnored: IgnoredFileEntry[];
   oversizedFiles: OversizedFileEntry[];
   blockers: string[];
+  blockerKinds: ShelveBlockerKind[];
   warnings: string[];
   canProceed: boolean;
   willCreateStub: boolean;

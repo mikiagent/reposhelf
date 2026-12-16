@@ -67,6 +67,7 @@ import type {
   ProjectInfo,
   RepoState,
   ScanSummary,
+  ShelveBlockerKind,
   ShelveGitAction,
   ShelveOptions,
   ShelvePlan,
@@ -642,10 +643,12 @@ export async function planShelve(
       findRebuildableArtifacts(resolved, { isGitRepo: false }),
     ]);
     const blockers: string[] = [];
+    const blockerKinds: ShelveBlockerKind[] = [];
     if (!options.createRepo) {
       blockers.push(
         'Not a Git repository. Pass --create-repo to initialize Git and push to a new private GitHub repo.'
       );
+      blockerKinds.push('no-remote');
     }
     return {
       targetPath: resolved,
@@ -666,6 +669,7 @@ export async function planShelve(
       unaccountedIgnored: [],
       oversizedFiles: [],
       blockers,
+      blockerKinds,
       warnings: options.createRepo
         ? ['Will run `git init -b main` and create a GitHub repository before shelving.']
         : [],
@@ -691,10 +695,12 @@ export async function planShelve(
   const vaultCandidates = Array.from(vaultMap.values());
 
   const blockers: string[] = [];
+  const blockerKinds: ShelveBlockerKind[] = [];
   const warnings: string[] = [];
 
   if (!git.remoteUrl && !options.createRepo) {
     blockers.push('No Git remote configured. Push to GitHub or pass --create-repo to create one.');
+    blockerKinds.push('no-remote');
   }
 
   if (oversizedFiles.length > 0) {
@@ -703,6 +709,7 @@ export async function planShelve(
         .map((f) => f.relPath)
         .join(', ')}`
     );
+    blockerKinds.push('oversized');
   }
 
   if (ignored.unaccountedIgnored.length > 0 && !options.force) {
@@ -712,6 +719,7 @@ export async function planShelve(
         .map((f) => f.relPath)
         .join(', ')}). Pass --force to discard them or add patterns to config.`
     );
+    blockerKinds.push('unaccounted-ignored');
   } else if (ignored.unaccountedIgnored.length > 0 && options.force) {
     warnings.push(
       `--force enabled: ${ignored.unaccountedIgnored.length} unaccounted ignored item(s) will be discarded.`
@@ -751,6 +759,7 @@ export async function planShelve(
     unaccountedIgnored: ignored.unaccountedIgnored,
     oversizedFiles,
     blockers,
+    blockerKinds,
     warnings,
     canProceed: blockers.length === 0,
     willCreateStub: options.noStub ? false : config.defaultStub,

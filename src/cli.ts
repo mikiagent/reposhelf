@@ -19,7 +19,7 @@ import { browseGitHubPath, getGhAuthUser, isGhAvailable } from './github.js';
 import { startUiServer } from './ui/server.js';
 import { deleteVault, inspectVault, isKeychainBacked, listVaults } from './vault.js';
 
-const VERSION = '0.5.0';
+const VERSION = '0.5.1';
 
 interface ParsedArgs {
   positional: string[];

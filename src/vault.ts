@@ -249,7 +249,10 @@ export async function restoreVault(repoKey: string, targetRepoPath: string): Pro
       throw new Error(`Vault integrity check failed while restoring ${file.relPath}`);
     }
     const baseName = path.basename(normalizedRel);
-    const mode = baseName.startsWith('.env') ? 0o600 : (file.mode || 0o600);
+    const isSecretExt = ['.p8', '.pem', '.key', '.p12', '.jks', '.keystore'].some((ext) =>
+      baseName.endsWith(ext)
+    );
+    const mode = baseName.startsWith('.env') || isSecretExt ? 0o600 : (file.mode || 0o600);
     await fs.writeFile(destPath, buf, { mode });
     await fs.chmod(destPath, mode);
     restored.push(normalizedRel);

@@ -37,6 +37,10 @@ export const REBUILDABLE_DIR_NAMES = new Set([
   '.vite',
   '.angular',
   'out',
+  '.godot',
+  '.vercel',
+  '.bundle',
+  'dist-test',
 ]);
 
 const NON_GIT_REBUILDABLE_DIR_NAMES = new Set([
@@ -193,7 +197,15 @@ export function isVaultCandidatePath(relPath: string, extraPatterns: string[] = 
     base === '.npmrc' ||
     base === '.pypirc' ||
     base === 'docker-compose.override.yml' ||
-    base.endsWith('.local.json')
+    base.endsWith('.local.json') ||
+    base.endsWith('.p8') ||
+    base.endsWith('.pem') ||
+    base.endsWith('.key') ||
+    base.endsWith('.p12') ||
+    base.endsWith('.jks') ||
+    base.endsWith('.keystore') ||
+    base === 'credentials.json' ||
+    /^service[-_]?account.*\.json$/i.test(base)
   ) {
     return true;
   }
@@ -211,7 +223,7 @@ export function isVaultCandidatePath(relPath: string, extraPatterns: string[] = 
 
 function isSafeJunkFile(relPath: string): boolean {
   const base = path.posix.basename(relPath.replace(/\\/g, '/'));
-  return SAFE_JUNK_BASENAMES.has(base) || base.endsWith('.tsbuildinfo');
+  return SAFE_JUNK_BASENAMES.has(base) || base.endsWith('.tsbuildinfo') || base.endsWith('.log');
 }
 
 function isInsideRebuildableDir(relPath: string): boolean {

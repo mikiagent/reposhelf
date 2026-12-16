@@ -10,6 +10,7 @@ import {
   executeShelve,
   executeWake,
   planBatchShelve,
+  planShelve,
   scanProjects,
 } from '../src/engine.js';
 import { execFileAsync } from '../src/exec.js';
@@ -500,4 +501,54 @@ test('10. starring, system disk stats, batch offload (all-unstarred), and UI sta
     `${batchRes.succeeded[0].wipRef}:REPOSHELF_HANDOFF.md`,
   ]);
   assert.ok(md.stdout.includes('Agent batch handoff'));
+});
+
+test('11. private keys (.p8) auto-vault with 0600, safe caches (.godot/.vercel/dist-test/*.log) do not block, and blockerKinds classifies accurately', async () => {
+  const { repoDir, bareDir } = await createTempRepoWithRemote('keys-and-caches');
+  await fs.writeFile(
+    path.join(repoDir, '.gitignore'),
+    'node_modules/\n.godot/\n.vercel/\ndist-test/\n*.log\n*.p8\nlocal.sqlite\n'
+  );
+  await git(repoDir, ['add', '.gitignore']);
+  await git(repoDir, ['commit', '-m', 'Update gitignore']);
+  await git(repoDir, ['push', 'origin', 'main']);
+
+  // Add safe rebuildable caches + log + .p8 private key
+  await fs.mkdir(path.join(repoDir, '.godot'), { recursive: true });
+  await fs.writeFile(path.join(repoDir, '.godot', 'cache.bin'), 'cache');
+  await fs.mkdir(path.join(repoDir, '.vercel'), { recursive: true });
+  await fs.writeFile(path.join(repoDir, '.vercel', 'project.json'), '{}');
+  await fs.mkdir(path.join(repoDir, 'dist-test'), { recursive: true });
+  await fs.writeFile(path.join(repoDir, 'dist-test', 'out.js'), 'compiled');
+  await fs.writeFile(path.join(repoDir, 'debug.log'), 'log line');
+  await fs.writeFile(path.join(repoDir, 'AuthKey_TEST.p8'), 'PRIVATE_KEY_DATA_XYZ');
+
+  // Check blockerKinds with unaccounted local.sqlite first
+  await fs.writeFile(path.join(repoDir, 'local.sqlite'), 'db');
+  const blockedPlan = await planShelve(repoDir);
+  assert.equal(blockedPlan.canProceed, false);
+  assert.ok(blockedPlan.blockerKinds.includes('unaccounted-ignored'));
+  await fs.unlink(path.join(repoDir, 'local.sqlite'));
+
+  // Now shelve: .godot, .vercel, dist-test, debug.log should not block, and AuthKey_TEST.p8 should auto-vault
+  const shelveRes = await executeShelve(repoDir);
+  assert.equal(shelveRes.vaultSummary?.fileCount, 1);
+  assert.equal(shelveRes.vaultSummary?.files[0].relPath, 'AuthKey_TEST.p8');
+
+  // Verify AuthKey_TEST.p8 did NOT leak into remote tree
+  const treeFiles = await execFileAsync('git', [
+    '--git-dir',
+    bareDir,
+    'ls-tree',
+    '-r',
+    '--name-only',
+    shelveRes.wipSha ?? 'refs/heads/main',
+  ]);
+  assert.equal(treeFiles.stdout.split('\n').includes('AuthKey_TEST.p8'), false);
+
+  // Wake and verify AuthKey_TEST.p8 restored with 0600 mode
+  await executeWake(repoDir);
+  assert.equal(await fs.readFile(path.join(repoDir, 'AuthKey_TEST.p8'), 'utf8'), 'PRIVATE_KEY_DATA_XYZ');
+  const p8Stat = await fs.stat(path.join(repoDir, 'AuthKey_TEST.p8'));
+  assert.equal(p8Stat.mode & 0o777, 0o600);
 });

@@ -491,8 +491,26 @@ export function renderDashboardHtml(sessionToken: string): string {
       font-size: 12px;
     }
     .batch-item:last-child { border-bottom: none; }
+    .batch-group-header {
+      padding: 6px 10px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      background: #131826;
+      border-bottom: 1px solid #1e2536;
+      position: sticky;
+      top: 0;
+    }
+    .batch-group-hint {
+      font-weight: 400;
+      text-transform: none;
+      letter-spacing: 0;
+      color: var(--muted);
+      margin-left: 6px;
+    }
     .batch-status-ready { color: var(--green); font-weight: 600; }
-    .batch-status-blocked { color: var(--red); font-weight: 600; }
+    .batch-status-blocked { color: var(--yellow); font-weight: 600; }
     pre {
       background: #080a0f;
       border: 1px solid var(--border);
@@ -982,28 +1000,78 @@ export function renderDashboardHtml(sessionToken: string): string {
         force: opts.force
       });
 
+      const readyGroup = [];
+      const noRemoteGroup = [];
+      const ignoredGroup = [];
+      const oversizedGroup = [];
+
+      for (const item of plan.items) {
+        const kinds = item.plan.blockerKinds || [];
+        if (item.plan.canProceed) {
+          readyGroup.push(item);
+        } else if (kinds.includes('oversized')) {
+          oversizedGroup.push(item);
+        } else if (kinds.includes('no-remote') && !kinds.includes('unaccounted-ignored')) {
+          noRemoteGroup.push(item);
+        } else if (kinds.includes('unaccounted-ignored')) {
+          ignoredGroup.push(item);
+        } else {
+          noRemoteGroup.push(item);
+        }
+      }
+
+      function renderBatchGroup(title, hint, colorCss, groupItems, kind) {
+        if (groupItems.length === 0) return '';
+        let html =
+          '<div class="batch-group-header" style="color:' + colorCss + ';">' +
+            esc(title) + ' (' + groupItems.length + ')' +
+            (hint ? '<span class="batch-group-hint">' + esc(hint) + '</span>' : '') +
+          '</div>';
+
+        for (const item of groupItems) {
+          let detail = '';
+          let badge = '<span class="batch-status-ready">READY</span>';
+          if (kind === 'ready') {
+            const vaultTag = item.plan.vaultCandidates.length
+              ? ' · 🔐 ' + item.plan.vaultCandidates.length + ' vaulted'
+              : '';
+            detail = esc(item.plan.targetDehydratedRef || item.plan.gitAction) + vaultTag;
+          } else if (kind === 'no-remote') {
+            badge = '<span class="batch-status-blocked" style="color:var(--cyan)">NEEDS REPO</span>';
+            detail = 'No GitHub remote configured yet';
+          } else if (kind === 'ignored') {
+            badge = '<span class="batch-status-blocked">UNBACKED-UP</span>';
+            const files = item.plan.unaccountedIgnored.slice(0, 4).map(f => f.relPath).join(', ');
+            const more = item.plan.unaccountedIgnored.length > 4
+              ? ' +' + (item.plan.unaccountedIgnored.length - 4) + ' more'
+              : '';
+            detail = esc(files + more);
+          } else if (kind === 'oversized') {
+            badge = '<span class="batch-status-blocked" style="color:var(--red)">TOO LARGE</span>';
+            detail = esc(item.plan.oversizedFiles.map(f => f.relPath + ' (' + fmtBytes(f.sizeBytes) + ')').join(', '));
+          }
+
+          html +=
+            '<div class="batch-item">' +
+              '<div style="min-width:0;flex:1;">' +
+                '<div><strong>' + (item.isStarred ? '★ ' : '') + esc(item.name) + '</strong> <span style="color:var(--muted)">(' + esc(item.branch) + ')</span></div>' +
+                '<div style="color:var(--muted);font-size:11px;margin-top:2px;">' + detail + '</div>' +
+              '</div>' +
+              '<div style="text-align:right;flex-shrink:0;">' +
+                '<div>' + fmtBytes(item.sizeBytes) + '</div>' +
+                badge +
+              '</div>' +
+            '</div>';
+        }
+        return html;
+      }
+
       const itemsHtml = plan.items.length === 0
         ? '<div class="batch-item" style="color:var(--muted)">No matching local branches in this scope.</div>'
-        : plan.items.map((item) => {
-            const statusHtml = item.plan.canProceed
-              ? '<span class="batch-status-ready">READY</span>'
-              : '<span class="batch-status-blocked" title="' + esc(item.plan.blockers.join(' | ')) + '">SKIPPED</span>';
-            const reasonHtml = !item.plan.canProceed
-              ? '<div style="color:var(--red);font-size:11px;margin-top:2px;">' + esc(item.plan.blockers[0] || '') + '</div>'
-              : '<div style="color:var(--muted);font-size:11px;margin-top:2px;">' + esc(item.plan.targetDehydratedRef || item.plan.gitAction) + '</div>';
-            return (
-              '<div class="batch-item">' +
-                '<div style="min-width:0;flex:1;">' +
-                  '<div><strong>' + (item.isStarred ? '★ ' : '') + esc(item.name) + '</strong> <span style="color:var(--muted)">(' + esc(item.branch) + ')</span></div>' +
-                  reasonHtml +
-                '</div>' +
-                '<div style="text-align:right;flex-shrink:0;">' +
-                  '<div>' + fmtBytes(item.sizeBytes) + '</div>' +
-                  statusHtml +
-                '</div>' +
-              '</div>'
-            );
-          }).join('');
+        : renderBatchGroup('Ready to Offload', 'Pushes to refs/heads/dehydrated/...', 'var(--green)', readyGroup, 'ready') +
+          renderBatchGroup('Needs New Private GitHub Repo', 'Check "Auto-create private GitHub repos" below', 'var(--cyan)', noRemoteGroup, 'no-remote') +
+          renderBatchGroup('Has Unbacked-Up Ignored Files', 'Star ★ to keep local, or check "Discard ignored" below', 'var(--yellow)', ignoredGroup, 'ignored') +
+          renderBatchGroup('Too Large for GitHub (>95 MB)', 'GitHub rejects files over 100 MB', 'var(--red)', oversizedGroup, 'oversized');
 
       const body =
         '<div class="tabs" id="batchScopeTabs" style="margin-bottom:12px;">' +
@@ -1013,7 +1081,7 @@ export function renderDashboardHtml(sessionToken: string): string {
         '</div>' +
         '<p style="font-size:13px;margin:8px 0;">' +
           '<strong style="color:var(--green)">' + plan.readyCount + ' ready</strong> · ' +
-          '<strong style="color:var(--red)">' + plan.blockedCount + ' safely skipped</strong> · ' +
+          '<strong style="color:var(--yellow)">' + plan.blockedCount + ' paused for review</strong> · ' +
           '<strong>' + fmtBytes(plan.totalFreeableBytes) + '</strong> will be freed' +
         '</p>' +
         '<div class="batch-list">' + itemsHtml + '</div>' +
@@ -1022,7 +1090,7 @@ export function renderDashboardHtml(sessionToken: string): string {
           '<input type="text" id="batchNoteInput" value="' + esc(opts.note || '') + '" placeholder="e.g. Offloading inactive branches; pick up from REPOSHELF_HANDOFF.md" style="width:100%;" />' +
         '</div>' +
         '<label class="check-row"><input type="checkbox" id="batchCreateRepo" ' + (opts.createRepo ? 'checked' : '') + ' /> Auto-create private GitHub repos for local-only repos</label>' +
-        '<label class="check-row"><input type="checkbox" id="batchForce" ' + (opts.force ? 'checked' : '') + ' /> Force discard unaccounted ignored files (e.g. local SQLite/assets)</label>';
+        '<label class="check-row"><input type="checkbox" id="batchForce" ' + (opts.force ? 'checked' : '') + ' /> Discard unaccounted ignored files (e.g. local SQLite/assets)</label>';
 
       openModal('Batch Offload to GitHub', body, [
         { label: 'Cancel', onClick: closeModal },
@@ -1132,8 +1200,19 @@ export function renderDashboardHtml(sessionToken: string): string {
           '</p>'
         : '';
 
-      const blockersHtml = plan.blockers.length
-        ? '<p style="color:var(--red);font-size:13px;"><strong>Blockers:</strong><br>' + plan.blockers.map(esc).join('<br>') + '</p>'
+      const friendlyBlockers = [];
+      const kinds = plan.blockerKinds || [];
+      if (kinds.includes('no-remote')) {
+        friendlyBlockers.push('No GitHub remote configured yet — check "Initialize Git & create a private GitHub repo" above to push and shelve.');
+      }
+      if (kinds.includes('unaccounted-ignored')) {
+        friendlyBlockers.push(plan.unaccountedIgnored.length + ' ignored item(s) are not backed up to GitHub — check "Discard unaccounted ignored files" above if you do not need them.');
+      }
+      if (kinds.includes('oversized')) {
+        friendlyBlockers.push('Contains file(s) over 95 MB (GitHub rejects files over 100 MB).');
+      }
+      const blockersHtml = friendlyBlockers.length
+        ? '<p style="color:var(--yellow);font-size:13px;"><strong>Needs Review:</strong><br>' + friendlyBlockers.map(esc).join('<br>') + '</p>'
         : '';
 
       const createRepoOpt = (!plan.remoteUrl || !plan.isGitRepo)
