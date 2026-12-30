@@ -1,4 +1,4 @@
-import type { ProjectInfo, RepoState } from './types.js';
+import type { ArtifactEntry, DangerTier, ProjectInfo, RepoState } from './types.js';
 
 const useColor = Boolean(process.stdout.isTTY) && !process.env.NO_COLOR;
 
@@ -47,6 +47,44 @@ export function formatRelativeTime(iso: string | null): string {
   if (day < 30) return `${day}d ago`;
   const mo = Math.floor(day / 30);
   return `${mo}mo ago`;
+}
+
+export function formatDangerBadge(danger: DangerTier | null | undefined): string {
+  switch (danger) {
+    case 'Safe':
+      return c('green', '[Safe]');
+    case 'Low':
+      return c('cyan', '[Low]');
+    case 'Medium':
+      return c('yellow', '[Medium]');
+    case 'High':
+      return c('red', '[High]');
+    default:
+      return c('dim', '[None]');
+  }
+}
+
+export function renderArtifactDiagnostics(
+  artifacts: ArtifactEntry[],
+  options: { indent?: string } = {}
+): string {
+  const indent = options.indent ?? '  ';
+  if (artifacts.length === 0) {
+    return `${indent}${c('dim', 'No rebuildable artifacts detected.')}`;
+  }
+  const lines: string[] = [];
+  for (const art of artifacts) {
+    const heldTag = art.heldBack
+      ? ` ${c('yellow', `[HELD BACK: ${art.heldBackReason ?? 'recently modified'}]`)}`
+      : '';
+    lines.push(
+      `${indent}${formatDangerBadge(art.danger)} ${c('bold', art.relPath)} (${formatBytes(art.sizeBytes)}) ${c('dim', art.label)}${heldTag}`
+    );
+    lines.push(`${indent}  What it is: ${art.whatItIs}`);
+    lines.push(`${indent}  On delete:  ${art.whatHappensOnDelete}`);
+    lines.push(`${indent}  Rebuild:    ${c('cyan', art.rebuildCommand)}`);
+  }
+  return lines.join('\n');
 }
 
 export function formatStateBadge(state: RepoState): string {

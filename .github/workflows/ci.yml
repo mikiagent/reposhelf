@@ -21,3 +21,4 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
+      - run: command -v cargo >/dev/null 2>&1 && cargo test --manifest-path native/reposhelf-fast/Cargo.toml || true

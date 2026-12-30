@@ -1,20 +1,29 @@
 #!/usr/bin/env node
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { DEFAULT_RECENT_HOLD_DAYS } from './artifacts.js';
 import { addWorkspaceRoot, getReposhelfHome, loadConfig, toggleStar } from './config.js';
 import {
   executeBatchShelve,
   executeDehydrate,
+  executeDehydrateAll,
   executeShelve,
   executeWake,
   planBatchShelve,
+  planDehydrate,
   planShelve,
   resolveEffectiveRoots,
   resolveLocalProjectPath,
   scanProjects,
 } from './engine.js';
 import { tryExecFile } from './exec.js';
-import { c, formatBytes, renderProjectTable } from './format.js';
+import {
+  c,
+  formatBytes,
+  formatDangerBadge,
+  renderArtifactDiagnostics,
+  renderProjectTable,
+} from './format.js';
 import { browseGitHubPath, getGhAuthUser, isGhAvailable } from './github.js';
 import { getRustBinaryPath, isRustAccelerated } from './native.js';
 import { startUiServer } from './ui/server.js';
@@ -44,7 +53,13 @@ function parseArgv(argv: string[]): ParsedArgs {
       } else {
         const key = arg.slice(2);
         const next = argv[i + 1];
-        if (next && !next.startsWith('-') && ['root', 'dir', 'port', 'sort', 'note'].includes(key)) {
+        if (
+          next &&
+          !next.startsWith('-') &&
+          ['root', 'dir', 'port', 'sort', 'note', 'confirm-plan', 'respect-recent-days'].includes(
+            key
+          )
+        ) {
           flags[key] = next;
           i += 1;
         } else {
@@ -65,7 +80,7 @@ function parseArgv(argv: string[]): ParsedArgs {
 
 function printHelp(): void {
   console.log(`
-${c('bold', 'RepoShelf')} v${VERSION} — iCloud Smart Sync for GitHub repositories
+${c('bold', 'RepoShelf')} v${VERSION}: iCloud Smart Sync for GitHub repositories
 
 ${c('bold', 'USAGE')}
   reposhelf <command> [options]
@@ -73,7 +88,8 @@ ${c('bold', 'USAGE')}
 ${c('bold', 'COMMANDS')}
   init [dir]                 Add workspace directory to RepoShelf config (default: cwd)
   status | ls                Show local, dehydrated, shelved, and GitHub cloud projects
-  dehydrate <target|--all>   Strip rebuildable bloat (node_modules, .venv, target/, etc.)
+  scan                       Inspect build bloat with risk tiers, plain-English notes, and rebuild commands
+  dehydrate <target|--all>   Strip rebuildable bloat (Trash-first by default; supports --plan / --confirm-plan)
   shelve <target|--all-unstarred|--all-starred|--all>
                              Safely snapshot WIP + .env vault to GitHub, then free disk
   wake <target>              Restore a shelved/cloud repo with partial clone + WIP + .env
@@ -87,6 +103,13 @@ ${c('bold', 'COMMANDS')}
 ${c('bold', 'COMMON OPTIONS')}
   --root <dir>               Override workspace root directory
   --dry-run                  Preview changes without deleting or pushing anything
+  --plan                     Create a 15-minute TTL confirmed dehydrate plan with SHA-256 hash
+  --confirm-plan <id>        Execute a previously generated dehydrate plan after hash/TTL verification
+  --trash                    Move dehydrated bloat to OS Trash (default for reversible undo)
+  --permanent                Permanently remove dehydrated bloat instead of moving to OS Trash
+  --respect-recent           Hold back caches modified in the last 7 days (default on --all)
+  --respect-recent-days <n>  Custom recent-modification safety holdback window in days
+  --include-recent           Include recently modified held-back caches in dehydration
   --force                    Discard unaccounted ignored files during shelve
   --no-stub                  Remove folder completely instead of leaving a .reposhelf.json stub
   --no-create-repo           Do not auto-create a private GitHub repo for local-only projects
@@ -108,6 +131,21 @@ ${c('bold', 'COMMON OPTIONS')}
 `);
 }
 
+function parseRecentDaysFlag(flags: Record<string, string | boolean>, defaultWhenUnset: number): number {
+  if (flags['include-recent']) return 0;
+  if (typeof flags['respect-recent-days'] === 'string') {
+    const parsed = Number.parseInt(flags['respect-recent-days'], 10);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      throw new Error(`Invalid --respect-recent-days value: ${flags['respect-recent-days']}`);
+    }
+    return parsed;
+  }
+  if (flags['respect-recent']) {
+    return DEFAULT_RECENT_HOLD_DAYS;
+  }
+  return defaultWhenUnset;
+}
+
 async function cmdInit(args: ParsedArgs): Promise<void> {
   const targetDir = args.positional[0] ?? process.cwd();
   const config = await addWorkspaceRoot(targetDir);
@@ -121,6 +159,7 @@ async function cmdStatus(args: ParsedArgs): Promise<void> {
   const includeCloud = args.flags['local-only'] ? false : true;
   const includeNonGit = args.flags['include-non-git'] ? true : undefined;
   const refreshCloud = Boolean(args.flags.refresh);
+  const respectRecentDays = parseRecentDaysFlag(args.flags, 0);
   const sort =
     args.flags.sort === 'name' || args.flags.sort === 'recent' ? args.flags.sort : 'size';
 
@@ -130,6 +169,7 @@ async function cmdStatus(args: ParsedArgs): Promise<void> {
     includeNonGit,
     refreshCloud,
     sort,
+    respectRecentDays,
   });
 
   if (args.flags.worktrees) {
@@ -165,9 +205,59 @@ async function cmdStatus(args: ParsedArgs): Promise<void> {
         `${c('green', `${formatBytes(summary.disk.availableBytes)} free`)}`
     );
   }
+  const heldPart =
+    (summary.totals.totalHeldBackBytes ?? 0) > 0
+      ? ` · ${c('yellow', formatBytes(summary.totals.totalHeldBackBytes ?? 0))} held back (recent)`
+      : '';
   console.log(
     `${c('bold', 'Projects:')} ${formatBytes(summary.totals.totalLocalBytes)} across local repos · ` +
-      `${c('magenta', formatBytes(summary.totals.totalReclaimableBytes))} reclaimable via dehydrate\n`
+      `${c('magenta', formatBytes(summary.totals.totalReclaimableBytes))} reclaimable via dehydrate${heldPart}\n`
+  );
+}
+
+async function cmdScan(args: ParsedArgs): Promise<void> {
+  const rootFlag = typeof args.flags.root === 'string' ? [args.flags.root] : undefined;
+  const includeNonGit = args.flags['include-non-git'] ? true : undefined;
+  const respectRecentDays = parseRecentDaysFlag(args.flags, DEFAULT_RECENT_HOLD_DAYS);
+  const sort =
+    args.flags.sort === 'name' || args.flags.sort === 'recent' ? args.flags.sort : 'size';
+
+  const summary = await scanProjects({
+    roots: rootFlag,
+    includeCloud: false,
+    includeNonGit,
+    sort,
+    respectRecentDays,
+  });
+
+  if (args.flags.json) {
+    console.log(JSON.stringify(summary, null, 2));
+    return;
+  }
+
+  const withArtifacts = summary.projects.filter(
+    (p) => (p.artifacts?.length ?? 0) > 0
+  );
+  console.log(
+    `\n${c('bold', 'RepoShelf Bloat Diagnostics')} ${c('dim', `(recent safety window: ${respectRecentDays}d)`)}\n`
+  );
+  if (withArtifacts.length === 0) {
+    console.log(c('dim', 'No rebuildable artifacts detected across scanned projects.\n'));
+    return;
+  }
+  for (const p of withArtifacts) {
+    console.log(
+      `${c('bold', p.name)} ${formatDangerBadge(p.highestDanger)} ${c('dim', p.localPath ?? '')}`
+    );
+    console.log(renderArtifactDiagnostics(p.artifacts ?? [], { indent: '  ' }));
+    console.log('');
+  }
+  console.log(
+    `${c('bold', 'Totals:')} ${c('magenta', formatBytes(summary.totals.totalReclaimableBytes))} eligible to dehydrate` +
+      ((summary.totals.totalHeldBackBytes ?? 0) > 0
+        ? ` · ${c('yellow', formatBytes(summary.totals.totalHeldBackBytes ?? 0))} held back (<${respectRecentDays}d active)`
+        : '') +
+      '\n'
   );
 }
 
@@ -175,48 +265,131 @@ async function cmdDehydrate(args: ParsedArgs): Promise<void> {
   const target = args.positional[0];
   const rootFlag = typeof args.flags.root === 'string' ? [args.flags.root] : undefined;
   const dryRun = Boolean(args.flags['dry-run']);
+  const permanent = Boolean(args.flags.permanent);
+  const deletionMode = permanent ? 'permanent' : 'trash';
+  const createPlanOnly = Boolean(args.flags.plan);
+  const confirmPlanId =
+    typeof args.flags['confirm-plan'] === 'string' ? args.flags['confirm-plan'] : undefined;
 
   if (!target && !args.flags.all) {
     throw new Error('Specify a project name/path or pass --all.');
   }
 
   if (args.flags.all) {
-    const summary = await scanProjects({ roots: rootFlag, includeCloud: false });
-    const candidates = summary.projects.filter(
-      (p) => p.localPath && p.state !== 'shelved' && p.reclaimableBytes > 0
-    );
-    if (candidates.length === 0) {
-      console.log(c('dim', 'No rebuildable bloat found across workspace.'));
+    const respectRecentDays = parseRecentDaysFlag(args.flags, DEFAULT_RECENT_HOLD_DAYS);
+    const includeHeldBack = Boolean(args.flags['include-recent']);
+    const bulk = await executeDehydrateAll({
+      dryRun,
+      roots: rootFlag,
+      deletionMode,
+      permanent,
+      respectRecentDays,
+      includeHeldBack,
+    });
+    if (args.flags.json) {
+      console.log(JSON.stringify(bulk, null, 2));
       return;
     }
-    let total = 0;
-    for (const p of candidates) {
-      const res = await executeDehydrate(p.localPath!, { dryRun, roots: rootFlag });
-      total += res.reclaimedBytes;
+    if (bulk.count === 0) {
       console.log(
-        `${dryRun ? '[dry-run] ' : ''}${c('cyan', '✓')} ${res.name}: ${formatBytes(res.reclaimedBytes)} (${res.removedArtifacts.map((a) => a.relPath).join(', ')})`
+        c(
+          'dim',
+          bulk.heldBackCount > 0
+            ? `No eligible bloat to dehydrate (${bulk.heldBackCount} recently modified item(s) totaling ${formatBytes(bulk.totalHeldBackBytes)} held back; pass --include-recent to include).`
+            : 'No rebuildable bloat found across workspace.'
+        )
+      );
+      return;
+    }
+    for (const res of bulk.results) {
+      console.log(
+        `${dryRun ? '[dry-run] ' : ''}${c('cyan', '✓')} ${res.name} ${formatDangerBadge(res.highestDanger)}: ${formatBytes(res.reclaimedBytes)} (${res.removedArtifacts.map((a) => `${a.relPath} [${a.danger}]`).join(', ')})`
       );
     }
+    const modeNote = deletionMode === 'trash' ? 'moved to OS Trash (reversible)' : 'permanently deleted';
     console.log(
-      `\n${dryRun ? 'Would reclaim' : 'Reclaimed'} ${c('bold', formatBytes(total))} across ${candidates.length} project(s).`
+      `\n${dryRun ? 'Would reclaim' : 'Reclaimed'} ${c('bold', formatBytes(bulk.totalReclaimedBytes))} across ${bulk.count} project(s) (${modeNote}).`
+    );
+    if (bulk.heldBackCount > 0) {
+      console.log(
+        c(
+          'yellow',
+          `Held back ${bulk.heldBackCount} recently modified cache(s) (${formatBytes(bulk.totalHeldBackBytes)}). Pass --include-recent to include them.`
+        )
+      );
+    }
+    return;
+  }
+
+  const respectRecentDays = parseRecentDaysFlag(args.flags, 0);
+  const includeHeldBack = Boolean(args.flags['include-recent']);
+
+  if (createPlanOnly) {
+    const resolved = await resolveLocalProjectPath(target, rootFlag);
+    const plan = await planDehydrate(resolved, {
+      deletionMode,
+      permanent,
+      respectRecentDays,
+      includeHeldBack,
+      persistPlan: true,
+    });
+    if (args.flags.json) {
+      console.log(JSON.stringify(plan, null, 2));
+      return;
+    }
+    console.log(`\n${c('bold', `Confirmed Dehydrate Plan: ${plan.name}`)}`);
+    console.log(`  Plan ID:       ${c('cyan', plan.planId)}`);
+    console.log(`  Plan Hash:     ${plan.planHash.slice(0, 16)}...`);
+    console.log(`  Expires At:    ${plan.expiresAt} (15m TTL)`);
+    console.log(`  Deletion Mode: ${plan.deletionMode === 'trash' ? 'OS Trash (reversible)' : 'Permanent delete'}`);
+    console.log(`  Eligible:      ${plan.itemCount} item(s), ${formatBytes(plan.reclaimBytes)}, highest risk ${formatDangerBadge(plan.highestDanger)}`);
+    if (plan.artifacts.length > 0) {
+      console.log('\nArtifacts to dehydrate:');
+      console.log(renderArtifactDiagnostics(plan.artifacts, { indent: '  ' }));
+    }
+    if (plan.heldBackArtifacts.length > 0) {
+      console.log(`\nHeld back (${plan.heldBackArtifacts.length} item(s), ${formatBytes(plan.heldBackBytes)}):`);
+      console.log(renderArtifactDiagnostics(plan.heldBackArtifacts, { indent: '  ' }));
+    }
+    console.log(
+      c('green', `\nExecute this exact plan: reposhelf dehydrate "${target}" --confirm-plan ${plan.planId}\n`)
     );
     return;
   }
 
-  const res = await executeDehydrate(target, { dryRun, roots: rootFlag });
+  const res = await executeDehydrate(target, {
+    dryRun,
+    roots: rootFlag,
+    deletionMode,
+    permanent,
+    respectRecentDays,
+    includeHeldBack,
+    confirmPlanId,
+  });
   if (args.flags.json) {
     console.log(JSON.stringify(res, null, 2));
     return;
   }
   if (res.removedArtifacts.length === 0) {
-    console.log(c('dim', `${res.name}: already clean (0 B reclaimable).`));
+    const heldNote =
+      res.heldBackArtifacts.length > 0
+        ? ` (${res.heldBackArtifacts.length} recent item(s) totaling ${formatBytes(res.heldBackBytes)} held back; pass --include-recent to include)`
+        : '';
+    console.log(c('dim', `${res.name}: already clean (0 B eligible)${heldNote}.`));
     return;
   }
+  const modeLabel = res.deletionMode === 'trash' ? 'OS Trash (reversible)' : 'permanent delete';
   console.log(
-    `${dryRun ? '[dry-run] ' : ''}${c('cyan', '✓')} Dehydrated ${c('bold', res.name)} — ${dryRun ? 'would reclaim' : 'reclaimed'} ${formatBytes(res.reclaimedBytes)}`
+    `${dryRun ? '[dry-run] ' : ''}${c('cyan', '✓')} Dehydrated ${c('bold', res.name)} (${modeLabel}): ${dryRun ? 'would reclaim' : 'reclaimed'} ${formatBytes(res.reclaimedBytes)} ${formatDangerBadge(res.highestDanger)}`
   );
-  for (const art of res.removedArtifacts) {
-    console.log(`  - ${art.relPath} (${formatBytes(art.sizeBytes)})`);
+  console.log(renderArtifactDiagnostics(res.removedArtifacts, { indent: '  ' }));
+  if (res.heldBackArtifacts.length > 0) {
+    console.log(
+      c(
+        'yellow',
+        `  Held back ${res.heldBackArtifacts.length} recent item(s) (${formatBytes(res.heldBackBytes)}): ${res.heldBackArtifacts.map((a) => a.relPath).join(', ')}`
+      )
+    );
   }
 }
 
@@ -584,6 +757,9 @@ async function main(): Promise<void> {
     case 'status':
     case 'ls':
       await cmdStatus(subArgs);
+      break;
+    case 'scan':
+      await cmdScan(subArgs);
       break;
     case 'dehydrate':
       await cmdDehydrate(subArgs);

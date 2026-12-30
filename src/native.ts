@@ -4,6 +4,13 @@ import { fileURLToPath } from 'node:url';
 import { tryExecFile } from './exec.js';
 import type { ArtifactEntry, OversizedFileEntry } from './types.js';
 
+export interface RustArtifactCandidate {
+  relPath: string;
+  absPath: string;
+  sizeBytes: number;
+  mtimeMs?: number | null;
+}
+
 export interface RustScannedTarget {
   fullPath: string;
   kind: 'stub' | 'git' | 'non-git';
@@ -14,7 +21,7 @@ export interface RustScannedTarget {
   mainWorktreePath: string | null;
   remoteUrl: string | null;
   mtimeMs: number | null;
-  artifacts: ArtifactEntry[];
+  artifacts: RustArtifactCandidate[];
   oversized: OversizedFileEntry[];
 }
 
@@ -29,7 +36,18 @@ function resolvePackageRoot(): string {
 
 export function getRustBinaryPath(): string {
   const exe = process.platform === 'win32' ? 'reposhelf-fast.exe' : 'reposhelf-fast';
-  return path.join(resolvePackageRoot(), 'native', 'reposhelf-fast', 'target', 'release', exe);
+  const localPath = path.join(resolvePackageRoot(), 'native', 'reposhelf-fast', 'target', 'release', exe);
+  if (fsSync.existsSync(localPath)) {
+    return localPath;
+  }
+  const cargoTargetDir = process.env.CARGO_TARGET_DIR?.trim();
+  if (cargoTargetDir) {
+    const sharedPath = path.join(path.resolve(cargoTargetDir), 'release', exe);
+    if (fsSync.existsSync(sharedPath)) {
+      return sharedPath;
+    }
+  }
+  return localPath;
 }
 
 export function isRustAccelerated(): boolean {

@@ -1,0 +1,62 @@
+name: Bug Report
+description: Report a crash, incorrect behavior, or unexpected CLI/UI/plugin error in RepoShelf.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue. Please do not paste secrets, `.env` values, or private tokens here.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen instead.
+      placeholder: Describe the issue clearly...
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command or UI action
+      description: Exact CLI command, Web UI modal, or Orca plugin action that triggered the issue.
+      placeholder: "reposhelf dehydrate my-app --plan --json"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: Minimal steps to reproduce on a temporary fixture repository.
+      placeholder: |
+        1. Create a temp git repo with ...
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux (x86_64)
+        - Linux (arm64)
+        - Windows / WSL
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Tool versions
+      description: Output of `reposhelf --version`, `node -v`, `git --version`, and `reposhelf doctor` (redacted).
+      placeholder: "reposhelf 0.8.5, Node v22.x, git 2.47"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output or logs
+      description: Relevant terminal output (please redact personal paths or credentials).
+      render: shell

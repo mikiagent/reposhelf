@@ -3,24 +3,33 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
+import {
+  ARTIFACT_CATALOG,
+  lookupArtifactRule,
+} from '../src/artifacts.js';
 import { isStubDirectory, toggleStar } from '../src/config.js';
 import {
   executeBatchShelve,
   executeDehydrate,
+  executeDehydrateAll,
   executeShelve,
   executeWake,
   planBatchShelve,
+  planDehydrate,
   planShelve,
   scanProjects,
 } from '../src/engine.js';
 import { execFileAsync } from '../src/exec.js';
 import { isRustAccelerated } from '../src/native.js';
+import { assertSafeArtifactTarget } from '../src/safety.js';
 import { startUiServer } from '../src/ui/server.js';
 import { inspectVault, packAndVerifyVault, restoreVault } from '../src/vault.js';
 
 let tempRoot = '';
 let reposhelfHome = '';
+let trashDir = '';
 const origHomeEnv = process.env.REPOSHELF_HOME;
+const origTrashEnv = process.env.REPOSHELF_TRASH_DIR;
 
 async function git(cwd: string, args: string[]): Promise<string> {
   const res = await execFileAsync('git', args, { cwd });
@@ -53,7 +62,9 @@ async function createTempRepoWithRemote(name: string): Promise<{ repoDir: string
 before(async () => {
   tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'reposhelf-test-'));
   reposhelfHome = path.join(tempRoot, '.reposhelf-home');
+  trashDir = path.join(tempRoot, '.reposhelf-trash');
   process.env.REPOSHELF_HOME = reposhelfHome;
+  process.env.REPOSHELF_TRASH_DIR = trashDir;
 });
 
 after(async () => {
@@ -61,6 +72,11 @@ after(async () => {
     delete process.env.REPOSHELF_HOME;
   } else {
     process.env.REPOSHELF_HOME = origHomeEnv;
+  }
+  if (origTrashEnv === undefined) {
+    delete process.env.REPOSHELF_TRASH_DIR;
+  } else {
+    process.env.REPOSHELF_TRASH_DIR = origTrashEnv;
   }
   await fs.rm(tempRoot, { recursive: true, force: true });
 });
@@ -833,4 +849,387 @@ test('16. keep-local secret strategy keeps .env, nested .env.local, and .p8 (060
   );
   const wokeP8Stat = await fs.stat(p8Path);
   assert.equal(wokeP8Stat.mode & 0o777, 0o600);
+});
+
+test('17. symlink escape, intermediate symlink, protected secret/.git paths, and TOCTOU tracked-file guards refuse deletion', async () => {
+  const { repoDir } = await createTempRepoWithRemote('safety-guards');
+  const outsideDir = path.join(tempRoot, 'outside-precious-dir');
+  await fs.mkdir(outsideDir, { recursive: true });
+  await fs.writeFile(path.join(outsideDir, 'precious.txt'), 'NEVER_DELETE_ME');
+
+  // 17a. Direct symlink node_modules -> outsideDir must be refused
+  const symlinkNm = path.join(repoDir, 'node_modules');
+  await fs.symlink(outsideDir, symlinkNm);
+  await assert.rejects(
+    () => assertSafeArtifactTarget(repoDir, symlinkNm, 'node_modules', true),
+    /Symlink escape guard/
+  );
+  // Also verify scan/dehydrate skips symlinked node_modules cleanly
+  const dehydrateRes = await executeDehydrate(repoDir);
+  assert.equal(dehydrateRes.removedArtifacts.length, 0);
+  assert.equal(await fs.readFile(path.join(outsideDir, 'precious.txt'), 'utf8'), 'NEVER_DELETE_ME');
+  await fs.unlink(symlinkNm);
+
+  // 17b. Intermediate symlink parent (apps -> outsideParent where outsideParent/node_modules exists)
+  const outsideParent = path.join(tempRoot, 'outside-parent');
+  await fs.mkdir(path.join(outsideParent, 'node_modules'), { recursive: true });
+  await fs.writeFile(path.join(outsideParent, 'node_modules', 'keep.js'), 'outside');
+  await fs.symlink(outsideParent, path.join(repoDir, 'apps'));
+  await assert.rejects(
+    () =>
+      assertSafeArtifactTarget(
+        repoDir,
+        path.join(repoDir, 'apps', 'node_modules'),
+        'apps/node_modules',
+        true
+      ),
+    /Symlink escape guard/
+  );
+  assert.equal(
+    await fs.readFile(path.join(outsideParent, 'node_modules', 'keep.js'), 'utf8'),
+    'outside'
+  );
+  await fs.unlink(path.join(repoDir, 'apps'));
+
+  // 17c. Protected paths (.git, .env, .env.local, .p8, .pem, traversal) unconditionally refused
+  for (const forbidden of ['.git', '.env', '.env.local', 'AuthKey.p8', 'server.pem', '../outside-precious-dir']) {
+    await assert.rejects(
+      () => assertSafeArtifactTarget(repoDir, path.join(repoDir, forbidden), forbidden, true),
+      /protected path/i
+    );
+  }
+
+  // 17d. TOCTOU git-tracked file race: untracked .turbo becomes tracked before guard runs
+  const turboDir = path.join(repoDir, '.turbo');
+  await fs.mkdir(turboDir, { recursive: true });
+  await fs.writeFile(path.join(turboDir, 'tracked.json'), '{"tracked":true}');
+  await git(repoDir, ['add', '-f', '.turbo/tracked.json']);
+  await assert.rejects(
+    () => assertSafeArtifactTarget(repoDir, turboDir, '.turbo', true),
+    /Git-tracked file guard/
+  );
+  assert.equal(
+    await fs.readFile(path.join(turboDir, 'tracked.json'), 'utf8'),
+    '{"tracked":true}'
+  );
+});
+
+test('18. confirmed-plan enforces SHA-256 hash match, 15-minute TTL, single-use consumption, and UI /api/dehydrate/plan flow', async () => {
+  const { repoDir } = await createTempRepoWithRemote('confirmed-plan');
+  const cacheDir = path.join(repoDir, '.next');
+  await fs.mkdir(cacheDir, { recursive: true });
+  await fs.writeFile(path.join(cacheDir, 'bundle.js'), 'a'.repeat(4096));
+
+  // Create persisted plan
+  const baseNow = Date.now();
+  const plan = await planDehydrate(repoDir, {
+    deletionMode: 'trash',
+    persistPlan: true,
+    nowMs: baseNow,
+  });
+  assert.ok(plan.planId.startsWith('plan_'));
+  assert.equal(plan.planHash.length, 64);
+  assert.equal(plan.itemCount, 1);
+  assert.equal(plan.highestDanger, 'Safe');
+  assert.equal(plan.ttlMs, 15 * 60 * 1000);
+
+  // 18a. Expired plan (> 15 minutes later) must be rejected and deleted
+  await assert.rejects(
+    () =>
+      executeDehydrate(repoDir, {
+        confirmPlanId: plan.planId,
+        nowMs: baseNow + 16 * 60 * 1000,
+      }),
+    /expired/i
+  );
+  assert.ok(await fs.stat(cacheDir));
+
+  // 18b. Mutating artifacts after planning triggers hash mismatch refusal
+  const plan2 = await planDehydrate(repoDir, {
+    deletionMode: 'trash',
+    persistPlan: true,
+    nowMs: baseNow,
+  });
+  await fs.mkdir(path.join(repoDir, '.turbo'), { recursive: true });
+  await fs.writeFile(path.join(repoDir, '.turbo', 'extra.bin'), 'z'.repeat(8192));
+  await assert.rejects(
+    () =>
+      executeDehydrate(repoDir, {
+        confirmPlanId: plan2.planId,
+        nowMs: baseNow + 1000,
+      }),
+    /hash mismatch|not found/i
+  );
+  // Note: because plan2 selected ['.next'], mutate '.next' size directly to test hash drift on selected item
+  await fs.writeFile(path.join(cacheDir, 'extra-chunk.js'), 'b'.repeat(65536));
+  await assert.rejects(
+    () =>
+      executeDehydrate(repoDir, {
+        confirmPlanId: plan2.planId,
+        nowMs: baseNow + 1000,
+      }),
+    /hash mismatch/i
+  );
+  assert.ok(await fs.stat(cacheDir));
+
+  // 18c. HTTP UI /api/dehydrate/plan -> /api/dehydrate with planId succeeds once, then replay fails
+  const server = await startUiServer({ port: 0, roots: [tempRoot], includeCloud: false });
+  try {
+    const planRes = await fetch(`${server.url}/api/dehydrate/plan`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Reposhelf-Token': server.sessionToken,
+      },
+      body: JSON.stringify({ target: repoDir, respectRecentDays: 0, deletionMode: 'trash' }),
+    });
+    assert.equal(planRes.status, 200);
+    const httpPlan = (await planRes.json()) as {
+      planId: string;
+      planHash: string;
+      itemCount: number;
+      deletionMode: string;
+    };
+    assert.equal(httpPlan.deletionMode, 'trash');
+    assert.equal(httpPlan.itemCount, 2);
+
+    const execRes = await fetch(`${server.url}/api/dehydrate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Reposhelf-Token': server.sessionToken,
+      },
+      body: JSON.stringify({ target: repoDir, planId: httpPlan.planId }),
+    });
+    assert.equal(execRes.status, 200);
+    const execJson = (await execRes.json()) as {
+      deletionMode: string;
+      trashedEntries?: Array<{ relPath: string; trashPath: string }>;
+    };
+    assert.equal(execJson.deletionMode, 'trash');
+    assert.equal(execJson.trashedEntries?.length, 2);
+
+    // Replay of consumed planId must fail
+    const replayRes = await fetch(`${server.url}/api/dehydrate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Reposhelf-Token': server.sessionToken,
+      },
+      body: JSON.stringify({ target: repoDir, planId: httpPlan.planId }),
+    });
+    assert.equal(replayRes.status, 500);
+  } finally {
+    await server.close();
+  }
+});
+
+test('19. held-back recent-cache protection excludes <7d active caches from bulk dehydrate totals unless explicitly chosen', async () => {
+  const recentRoot = path.join(tempRoot, 'recent-holdback-root');
+  await fs.mkdir(recentRoot, { recursive: true });
+  const repoDir = path.join(recentRoot, 'active-cache-repo');
+  await fs.mkdir(repoDir, { recursive: true });
+  await execFileAsync('git', ['init', '-b', 'main', repoDir]);
+  await git(repoDir, ['config', 'user.name', 'Test User']);
+  await git(repoDir, ['config', 'user.email', 'test@example.com']);
+  await fs.writeFile(path.join(repoDir, '.gitignore'), 'node_modules/\n.next/\n');
+  await fs.writeFile(path.join(repoDir, 'app.ts'), 'export const ok = true;\n');
+  await git(repoDir, ['add', '.']);
+  await git(repoDir, ['commit', '-m', 'init']);
+
+  // Stale cache (14 days old)
+  const staleDir = path.join(repoDir, 'node_modules', 'old-pkg');
+  await fs.mkdir(staleDir, { recursive: true });
+  const staleFile = path.join(staleDir, 'index.js');
+  await fs.writeFile(staleFile, 'x'.repeat(16384));
+  const fourteenDaysAgo = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
+  await fs.utimes(staleFile, fourteenDaysAgo, fourteenDaysAgo);
+  await fs.utimes(staleDir, fourteenDaysAgo, fourteenDaysAgo);
+  await fs.utimes(path.join(repoDir, 'node_modules'), fourteenDaysAgo, fourteenDaysAgo);
+
+  // Fresh cache (modified right now)
+  const freshDir = path.join(repoDir, '.next');
+  await fs.mkdir(freshDir, { recursive: true });
+  await fs.writeFile(path.join(freshDir, 'build.js'), 'y'.repeat(16384));
+
+  // Scan with 7-day safety window
+  const scan = await scanProjects({
+    roots: [recentRoot],
+    includeCloud: false,
+    respectRecentDays: 7,
+  });
+  const proj = scan.projects.find((p) => p.localPath === repoDir);
+  assert.ok(proj);
+  const nmArt = proj.artifacts?.find((a) => a.relPath === 'node_modules');
+  const nextArt = proj.artifacts?.find((a) => a.relPath === '.next');
+  assert.ok(nmArt);
+  assert.ok(nextArt);
+  assert.equal(nmArt.heldBack, false);
+  assert.equal(nextArt.heldBack, true);
+  assert.ok(nextArt.heldBackReason?.includes('7d'));
+  assert.equal(proj.heldBackCount, 1);
+  assert.equal(proj.reclaimableBytes, nmArt.sizeBytes);
+  assert.equal(proj.heldBackBytes, nextArt.sizeBytes);
+
+  // Bulk dehydrate removes ONLY stale node_modules and keeps fresh .next intact
+  const bulkRes = await executeDehydrateAll({
+    roots: [recentRoot],
+    respectRecentDays: 7,
+    deletionMode: 'trash',
+  });
+  assert.equal(bulkRes.count, 1);
+  assert.equal(bulkRes.heldBackCount, 1);
+  await assert.rejects(() => fs.stat(path.join(repoDir, 'node_modules')));
+  assert.equal(await fs.readFile(path.join(freshDir, 'build.js'), 'utf8'), 'y'.repeat(16384));
+
+  // Explicit opt-in includes the held-back .next cache
+  const explicitRes = await executeDehydrate(repoDir, {
+    respectRecentDays: 7,
+    includeHeldBack: true,
+    deletionMode: 'trash',
+  });
+  assert.equal(explicitRes.removedArtifacts.length, 1);
+  assert.equal(explicitRes.removedArtifacts[0].relPath, '.next');
+  await assert.rejects(() => fs.stat(freshDir));
+});
+
+test('20. trash-first dehydration moves artifacts to isolated XDG Trash with .trashinfo metadata while --permanent skips Trash', async () => {
+  const { repoDir } = await createTempRepoWithRemote('trash-vs-perm');
+  const nmFile = path.join(repoDir, 'node_modules', 'demo', 'payload.txt');
+  await fs.mkdir(path.dirname(nmFile), { recursive: true });
+  await fs.writeFile(nmFile, 'RECOVERABLE_FROM_TRASH_123');
+
+  const turboFile = path.join(repoDir, '.turbo', 'cache.txt');
+  await fs.mkdir(path.dirname(turboFile), { recursive: true });
+  await fs.writeFile(turboFile, 'PERMANENT_DELETE_456');
+
+  // 20a. Default Trash-first dehydration of node_modules only
+  const trashRes = await executeDehydrate(repoDir, {
+    selectedRelPaths: ['node_modules'],
+    deletionMode: 'trash',
+  });
+  assert.equal(trashRes.deletionMode, 'trash');
+  assert.equal(trashRes.trashedEntries?.length, 1);
+  const rec = trashRes.trashedEntries![0];
+  assert.equal(rec.relPath, 'node_modules');
+  assert.ok(rec.trashPath.startsWith(trashDir));
+  assert.equal(
+    await fs.readFile(path.join(rec.trashPath, 'demo', 'payload.txt'), 'utf8'),
+    'RECOVERABLE_FROM_TRASH_123'
+  );
+  assert.ok(rec.infoPath);
+  const infoText = await fs.readFile(rec.infoPath!, 'utf8');
+  assert.ok(infoText.includes('[Trash Info]'));
+  assert.ok(infoText.includes('Path='));
+  assert.ok(infoText.includes('DeletionDate='));
+
+  // 20b. Permanent opt-in removes .turbo without adding to Trash
+  const trashFilesBefore = (await fs.readdir(path.join(trashDir, 'files'))).length;
+  const permRes = await executeDehydrate(repoDir, {
+    selectedRelPaths: ['.turbo'],
+    permanent: true,
+  });
+  assert.equal(permRes.deletionMode, 'permanent');
+  assert.equal(permRes.trashedEntries, undefined);
+  await assert.rejects(() => fs.stat(path.join(repoDir, '.turbo')));
+  const trashFilesAfter = (await fs.readdir(path.join(trashDir, 'files'))).length;
+  assert.equal(trashFilesAfter, trashFilesBefore);
+});
+
+test('21. expanded artifact catalog metadata, vendor/bundle & .terraform risk diagnostics, and trust docs checks', async () => {
+  const requiredPatterns = [
+    'node_modules',
+    '.pnpm-store',
+    '.bun',
+    '.next',
+    '.nuxt',
+    '.svelte-kit',
+    '.turbo',
+    '.parcel-cache',
+    'dist',
+    'build',
+    'target',
+    '.venv',
+    'venv',
+    '__pycache__',
+    '.pytest_cache',
+    '.mypy_cache',
+    '.ruff_cache',
+    '.gradle',
+    'Pods',
+    'DerivedData',
+    '.dart_tool',
+    'zig-cache',
+    'vendor/bundle',
+    '.terraform',
+    '.cache',
+  ];
+
+  const validDangers = new Set(['Safe', 'Low', 'Medium', 'High']);
+  for (const pat of requiredPatterns) {
+    const rule = lookupArtifactRule(pat);
+    assert.ok(rule, `Missing catalog rule for ${pat}`);
+    assert.ok(rule.id.length > 0);
+    assert.ok(rule.label.length > 0);
+    assert.ok(validDangers.has(rule.danger), `Invalid danger tier for ${pat}: ${rule.danger}`);
+    assert.ok(rule.whatItIs.length > 10);
+    assert.ok(rule.whatHappensOnDelete.length > 10);
+    assert.ok(rule.rebuildCommand.length > 3);
+    assert.equal(/[\u2014\u2013]/.test(rule.whatItIs + rule.whatHappensOnDelete + rule.rebuildCommand), false);
+  }
+  assert.equal(lookupArtifactRule('.terraform')?.danger, 'High');
+  assert.equal(lookupArtifactRule('apps/web/vendor/bundle')?.id, 'ruby_vendor_bundle');
+  assert.ok(ARTIFACT_CATALOG.length >= 35);
+
+  // Detect new Fresher-coverage directories in a real git repo and verify plan metadata
+  const { repoDir } = await createTempRepoWithRemote('expanded-catalog-repo');
+  await fs.writeFile(
+    path.join(repoDir, '.gitignore'),
+    '.pnpm-store/\n.bun/\n.svelte-kit/\n.dart_tool/\nzig-cache/\nvendor/bundle/\n.terraform/\n.cache/\n'
+  );
+  await git(repoDir, ['add', '.gitignore']);
+  await git(repoDir, ['commit', '-m', 'ignore expanded caches']);
+
+  for (const rel of [
+    '.pnpm-store',
+    '.bun',
+    '.svelte-kit',
+    '.dart_tool',
+    'zig-cache',
+    'vendor/bundle',
+    '.terraform',
+    '.cache',
+  ]) {
+    await fs.mkdir(path.join(repoDir, rel), { recursive: true });
+    await fs.writeFile(path.join(repoDir, rel, 'sample.bin'), 'z'.repeat(2048));
+  }
+
+  const plan = await planDehydrate(repoDir);
+  const foundRels = new Set(plan.artifacts.map((a) => a.relPath));
+  for (const rel of [
+    '.pnpm-store',
+    '.bun',
+    '.svelte-kit',
+    '.dart_tool',
+    'zig-cache',
+    'vendor/bundle',
+    '.terraform',
+    '.cache',
+  ]) {
+    assert.ok(foundRels.has(rel), `Expected ${rel} in plan.artifacts`);
+  }
+  assert.equal(plan.highestDanger, 'High');
+  const tfArt = plan.artifacts.find((a) => a.relPath === '.terraform');
+  assert.equal(tfArt?.danger, 'High');
+  assert.equal(tfArt?.rebuildCommand, 'terraform init');
+
+  // Verify README.md and docs/RESTRICTIONS.md exist, cover catalog rules, and contain zero em/en dashes
+  const repoRoot = path.resolve(process.cwd());
+  const readme = await fs.readFile(path.join(repoRoot, 'README.md'), 'utf8');
+  const restrictions = await fs.readFile(path.join(repoRoot, 'docs', 'RESTRICTIONS.md'), 'utf8');
+  assert.equal(/[\u2014\u2013]/.test(readme), false, 'README.md must not contain em/en dashes');
+  assert.equal(/[\u2014\u2013]/.test(restrictions), false, 'docs/RESTRICTIONS.md must not contain em/en dashes');
+  for (const pat of requiredPatterns) {
+    assert.ok(readme.includes(`\`${pat}\``), `README.md risk table missing pattern ${pat}`);
+  }
 });

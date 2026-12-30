@@ -2,6 +2,21 @@ export type ProjectState = 'local' | 'dehydrated' | 'shelved' | 'cloud';
 
 export type BatchOffloadScope = 'non-starred' | 'all';
 
+export type DangerTier = 'Safe' | 'Low' | 'Medium' | 'High';
+
+export interface ArtifactDiagnosticRow {
+  id: string;
+  relPath: string;
+  label: string;
+  sizeBytes: number;
+  danger: DangerTier;
+  whatItIs: string;
+  whatHappensOnDelete: string;
+  rebuildCommand: string;
+  heldBack: boolean;
+  heldBackReason?: string | null;
+}
+
 export interface OrcaProjectRow {
   orcaProjectId: string;
   orcaHostId: string | null;
@@ -14,6 +29,11 @@ export interface OrcaProjectRow {
   state: ProjectState;
   starred: boolean;
   localBytes: number;
+  reclaimableBytes?: number;
+  heldBackBytes?: number;
+  heldBackCount?: number;
+  highestDanger?: DangerTier | null;
+  artifacts?: ArtifactDiagnosticRow[];
   branch: string | null;
   dirty: boolean;
   githubRepo: string | null;
@@ -27,6 +47,11 @@ export interface RepoShelfProjectRow {
   state: ProjectState;
   starred: boolean;
   localBytes: number;
+  reclaimableBytes?: number;
+  heldBackBytes?: number;
+  heldBackCount?: number;
+  highestDanger?: DangerTier | null;
+  artifacts?: ArtifactDiagnosticRow[];
   branch: string | null;
   dirty: boolean;
   githubRepo: string | null;
@@ -42,6 +67,7 @@ export interface StorageSummary {
   diskUsedPercent: number;
   totalLocalRepoBytes: number;
   recoverableBytes: number;
+  heldBackBytes?: number;
   localCount: number;
   dehydratedCount: number;
   shelvedCount: number;
@@ -59,6 +85,8 @@ export interface SnapshotResponse {
   activeJobs: ProgressEvent[];
   autoHideShelved: boolean;
   keepSecretsInFolder: boolean;
+  trashFirstDehydrate: boolean;
+  respectRecentDays: number;
   uiUrl: string;
 }
 
