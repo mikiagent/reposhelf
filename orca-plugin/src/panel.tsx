@@ -24,8 +24,10 @@ import {
 } from 'orca';
 import type {
   ActionResult,
+  ArtifactDiagnosticRow,
   BatchOffloadScope,
   BatchPlanResponse,
+  DangerTier,
   JobCompletedEvent,
   OrcaProjectRow,
   ProgressEvent,
@@ -66,6 +68,49 @@ function stateBadgeTone(state: string): 'neutral' | 'accent' | 'success' | 'warn
     default:
       return 'neutral';
   }
+}
+
+function dangerBadgeTone(danger: DangerTier | null | undefined): 'neutral' | 'accent' | 'success' | 'warning' | 'danger' {
+  switch (danger) {
+    case 'Safe':
+      return 'success';
+    case 'Low':
+      return 'accent';
+    case 'Medium':
+      return 'warning';
+    case 'High':
+      return 'danger';
+    default:
+      return 'neutral';
+  }
+}
+
+function renderArtifactDiagnosticsBlock(artifacts: ArtifactDiagnosticRow[] | undefined) {
+  if (!artifacts || artifacts.length === 0) return null;
+  return (
+    <Collapsible
+      title={`Build-bloat breakdown (${artifacts.length})`}
+      description="Plain-English risk tiers, what happens on delete, and rebuild commands"
+    >
+      <Stack gap="xs">
+        {artifacts.map((art, i) => (
+          <Stack key={`${art.id}-${art.relPath}-${i}`} gap="xs">
+            <Row gap="xs" align="center" wrap>
+              <Badge tone={dangerBadgeTone(art.danger)}>{art.danger}</Badge>
+              <Text size="sm">
+                {art.relPath} ({formatBytes(art.sizeBytes)}) · {art.label}
+              </Text>
+              {art.heldBack ? <Badge tone="warning">Held back (&lt;7d)</Badge> : null}
+            </Row>
+            <Text size="sm">
+              What it is: {art.whatItIs} Rebuild: {art.rebuildCommand}
+            </Text>
+            {art.heldBackReason ? <Text size="sm">{art.heldBackReason}</Text> : null}
+          </Stack>
+        ))}
+      </Stack>
+    </Collapsible>
+  );
 }
 
 function hydrateActiveJobs(list: ProgressEvent[] | undefined): void {
@@ -299,7 +344,7 @@ export default function RepoShelfPanel() {
               Mac SSD: {formatBytes(storage.diskUsedBytes)} / {formatBytes(storage.diskTotalBytes)} ({storage.diskUsedPercent}% used · {formatBytes(storage.diskFreeBytes)} free)
             </Text>
             <Text size="sm">
-              Repos: {formatBytes(storage.totalLocalRepoBytes)} ({formatBytes(storage.recoverableBytes)} artifacts)
+              Repos: {formatBytes(storage.totalLocalRepoBytes)} ({formatBytes(storage.recoverableBytes)} eligible{(storage.heldBackBytes ?? 0) > 0 ? ` · ${formatBytes(storage.heldBackBytes ?? 0)} held back` : ''})
             </Text>
           </Row>
 
@@ -311,6 +356,20 @@ export default function RepoShelfPanel() {
               <Badge tone="neutral">{storage.cloudCount} cloud</Badge>
             </Row>
             <Row gap="md" align="center" wrap>
+              <Switch
+                label="Trash-first dehydrate"
+                checked={snapshot.trashFirstDehydrate}
+                onChange={(checked) => {
+                  void plugin.request('reposhelf.setTrashFirst', { enabled: checked }).then(() => refreshSnapshot());
+                }}
+              />
+              <Switch
+                label="Hold back <7d caches"
+                checked={snapshot.respectRecentDays > 0}
+                onChange={(checked) => {
+                  void plugin.request('reposhelf.setRespectRecent', { enabled: checked }).then(() => refreshSnapshot());
+                }}
+              />
               <Switch
                 label="Keep keys in folder"
                 checked={snapshot.keepSecretsInFolder}
@@ -329,11 +388,11 @@ export default function RepoShelfPanel() {
           </Row>
 
           <Text size="sm">
-            🔒 Secrets (.env, .p8) stay local on this Mac — never uploaded to GitHub.
+            🔒 Secrets (.env, .p8) stay local on this machine and are never uploaded to GitHub.
           </Text>
 
           <Text size="sm">
-            Dehydrate = strip caches locally · Shelve = push WIP to GitHub &amp; free SSD · Wake = restore
+            Dehydrate = Trash-first cache cleanup · Shelve = push WIP to GitHub &amp; free SSD · Wake = restore
           </Text>
 
           <Collapsible
@@ -342,10 +401,10 @@ export default function RepoShelfPanel() {
           >
             <Stack gap="xs">
               <Text size="sm">
-                Dehydrate: Strips gitignored build &amp; dependency caches (node_modules, target, .next, Pods). Keeps all source code, .git, and .env keys local — never touches GitHub.
+                Dehydrate: Moves verified gitignored build &amp; dependency caches (node_modules, target, .next, Pods, .venv) to OS Trash by default, with 4-tier risk badges and 7-day active cache holdback. Keeps source code, .git, and .env keys intact.
               </Text>
               <Text size="sm">
-                Shelve: Pushes code + uncommitted WIP (REPOSHELF_HANDOFF.md) to a private dehydrated/... branch on GitHub, verifies the remote SHA, frees local SSD space, and hides the project in Orca&apos;s sidebar to prevent ⚠️ warnings. Secrets stay local on this Mac (kept in-folder or Mac Keychain vault — never uploaded).
+                Shelve: Pushes code + uncommitted WIP (REPOSHELF_HANDOFF.md) to a private dehydrated/... branch on GitHub, verifies the remote SHA, frees local SSD space, and hides the project in Orca&apos;s sidebar to prevent ⚠️ warnings. Secrets stay local (kept in-folder or Keychain vault, never uploaded).
               </Text>
               <Text size="sm">
                 Wake: Restores a shelved or cloud repo from GitHub via partial clone, replays uncommitted WIP, merges your local keys back in, unhides the project in Orca, and opens its workspace.
@@ -418,6 +477,12 @@ export default function RepoShelfPanel() {
                       {op.hasWarningTriangle ? <Badge tone="danger">⚠️ missing</Badge> : null}
                       {op.orcaHidden ? <Badge tone="neutral">hidden</Badge> : null}
                       <Badge tone={stateBadgeTone(op.state)}>{op.state}</Badge>
+                      {op.highestDanger ? (
+                        <Badge tone={dangerBadgeTone(op.highestDanger)}>{op.highestDanger}</Badge>
+                      ) : null}
+                      {(op.heldBackCount ?? 0) > 0 ? (
+                        <Badge tone="warning">{op.heldBackCount} held (&lt;7d)</Badge>
+                      ) : null}
                       {op.state === 'shelved' || op.state === 'cloud' || op.hasWarningTriangle ? (
                         <Button
                           size="sm"
@@ -474,6 +539,7 @@ export default function RepoShelfPanel() {
                         </>
                       )}
                     </Row>
+                    {renderArtifactDiagnosticsBlock(op.artifacts)}
                     {isBusy ? (
                       <Stack gap="xs">
                         <Row gap="xs" align="center">
@@ -507,6 +573,12 @@ export default function RepoShelfPanel() {
                   <Stack gap="xs">
                     <Row gap="xs" align="center" wrap>
                       <Badge tone={stateBadgeTone(p.state)}>{p.state}</Badge>
+                      {p.highestDanger ? (
+                        <Badge tone={dangerBadgeTone(p.highestDanger)}>{p.highestDanger}</Badge>
+                      ) : null}
+                      {(p.heldBackCount ?? 0) > 0 ? (
+                        <Badge tone="warning">{p.heldBackCount} held (&lt;7d)</Badge>
+                      ) : null}
                       <Button
                         size="sm"
                         variant="outline"
@@ -547,6 +619,7 @@ export default function RepoShelfPanel() {
                         {isBusy && job?.operation === 'shelve' ? 'Shelving…' : 'Shelve'}
                       </Button>
                     </Row>
+                    {renderArtifactDiagnosticsBlock(p.artifacts)}
                     {isBusy ? (
                       <Stack gap="xs">
                         <Row gap="xs" align="center">
@@ -646,7 +719,7 @@ export default function RepoShelfPanel() {
               <Card>
                 <Stack gap="xs">
                   <Heading level={4}>
-                    Batch Plan ({batchPlan.scope}) — {formatBytes(batchPlan.totalBytesToFree)} recoverable
+                    Batch Plan ({batchPlan.scope}): {formatBytes(batchPlan.totalBytesToFree)} recoverable
                   </Heading>
                   <List>
                     {batchPlan.items.map((item, idx) => (

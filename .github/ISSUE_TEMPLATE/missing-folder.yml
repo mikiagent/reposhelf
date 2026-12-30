@@ -1,0 +1,58 @@
+name: Missing Build-Bloat Folder
+description: Request adding a new rebuildable cache or build artifact folder to RepoShelf's artifact catalog.
+title: "[Missing Folder]: "
+labels: ["enhancement", "catalog"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Suggest a rebuildable developer build cache or dependency folder to add to `ARTIFACT_CATALOG` in `src/artifacts.ts`.
+  - type: input
+    id: folder_pattern
+    attributes:
+      label: Folder name or relative path
+      description: Exact directory name or relative path inside a repository.
+      placeholder: "e.g. .zig-cache, vendor/bundle, .svelte-kit"
+    validations:
+      required: true
+  - type: input
+    id: ecosystem
+    attributes:
+      label: Language, framework, or tool ecosystem
+      placeholder: "e.g. Elixir / Mix, SwiftPM, Bazel, Unity"
+    validations:
+      required: true
+  - type: dropdown
+    id: suggested_danger
+    attributes:
+      label: Suggested danger tier
+      options:
+        - Safe (fully ephemeral cache, fast automatic regeneration)
+        - Low (compiled output or build target, takes seconds to minutes to rebuild)
+        - Medium (local environment or vendored deps, may need network/lockfile reinstall)
+        - High (provider plugins or stateful local tooling cache requiring explicit re-init)
+    validations:
+      required: true
+  - type: textarea
+    id: explanation
+    attributes:
+      label: Plain-English explanation and deletion impact
+      description: What is stored in this folder, and what happens right after deleting it?
+    validations:
+      required: true
+  - type: input
+    id: rebuild_cmd
+    attributes:
+      label: Exact rebuild command
+      placeholder: "e.g. mix deps.get && mix compile"
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety_checks
+    attributes:
+      label: Safety verification
+      options:
+        - label: This folder is normally gitignored and never holds user-authored source code or credentials.
+          required: true
+        - label: Deleting this folder can be cleanly reversed by OS Trash restore or running the rebuild command above.
+          required: true

@@ -37,6 +37,8 @@ type OrcaWorkspace = {
 
 let autoHideShelved = true;
 let keepSecretsInFolder = true;
+let trashFirstDehydrate = true;
+let respectRecentDays = 7;
 const activeJobs = new Map<string, ProgressEvent>();
 
 function formatBytes(bytes: number): string {
@@ -117,7 +119,11 @@ function postCompleted(orca: OrcaWorkerApi, ev: JobCompletedEvent): void {
 async function buildSnapshot(orca: OrcaWorkerApi): Promise<SnapshotResponse> {
   const start = Date.now();
   const engine = await loadEngine();
-  const scan = await engine.scanProjects({ includeCloud: true, sort: 'size' });
+  const scan = await engine.scanProjects({
+    includeCloud: true,
+    sort: 'size',
+    respectRecentDays,
+  });
   const scanDurationMs = Date.now() - start;
 
   const projectRes = await safeHostCall<{ projects: OrcaProject[] }>(orca, 'project.list', undefined);
@@ -174,6 +180,22 @@ async function buildSnapshot(orca: OrcaWorkerApi): Promise<SnapshotResponse> {
       state,
       starred: matched?.starred ?? false,
       localBytes: matched?.sizeBytes ?? 0,
+      reclaimableBytes: matched?.reclaimableBytes ?? 0,
+      heldBackBytes: matched?.heldBackBytes ?? 0,
+      heldBackCount: matched?.heldBackCount ?? 0,
+      highestDanger: matched?.highestDanger ?? null,
+      artifacts: (matched?.artifacts ?? []).slice(0, 8).map((a) => ({
+        id: a.id,
+        relPath: a.relPath,
+        label: a.label,
+        sizeBytes: a.sizeBytes,
+        danger: a.danger,
+        whatItIs: a.whatItIs,
+        whatHappensOnDelete: a.whatHappensOnDelete,
+        rebuildCommand: a.rebuildCommand,
+        heldBack: a.heldBack,
+        heldBackReason: a.heldBackReason ?? null,
+      })),
       branch: matched?.branch ?? wsList[0]?.branch ?? null,
       dirty: matched?.isDirty ?? false,
       githubRepo: matched?.githubRepo ?? null,
@@ -197,6 +219,22 @@ async function buildSnapshot(orca: OrcaWorkerApi): Promise<SnapshotResponse> {
       state,
       starred: p.starred,
       localBytes: p.sizeBytes,
+      reclaimableBytes: p.reclaimableBytes,
+      heldBackBytes: p.heldBackBytes ?? 0,
+      heldBackCount: p.heldBackCount ?? 0,
+      highestDanger: p.highestDanger ?? null,
+      artifacts: (p.artifacts ?? []).slice(0, 8).map((a) => ({
+        id: a.id,
+        relPath: a.relPath,
+        label: a.label,
+        sizeBytes: a.sizeBytes,
+        danger: a.danger,
+        whatItIs: a.whatItIs,
+        whatHappensOnDelete: a.whatHappensOnDelete,
+        rebuildCommand: a.rebuildCommand,
+        heldBack: a.heldBack,
+        heldBackReason: a.heldBackReason ?? null,
+      })),
       branch: p.branch,
       dirty: p.isDirty,
       githubRepo: p.githubRepo,
@@ -239,6 +277,7 @@ async function buildSnapshot(orca: OrcaWorkerApi): Promise<SnapshotResponse> {
       diskUsedPercent,
       totalLocalRepoBytes: scan.totals.totalLocalBytes,
       recoverableBytes: scan.totals.totalReclaimableBytes,
+      heldBackBytes: scan.totals.totalHeldBackBytes ?? 0,
       localCount: scan.totals.activeCount,
       dehydratedCount: scan.totals.dehydratedCount,
       shelvedCount: scan.totals.shelvedCount,
@@ -253,6 +292,8 @@ async function buildSnapshot(orca: OrcaWorkerApi): Promise<SnapshotResponse> {
     activeJobs: Array.from(activeJobs.values()),
     autoHideShelved,
     keepSecretsInFolder,
+    trashFirstDehydrate,
+    respectRecentDays,
     uiUrl: 'http://127.0.0.1:4747',
   };
 }
@@ -409,6 +450,22 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { keepSecretsInFolder };
   });
 
+  orca.panels.handle('reposhelf.setTrashFirst', async (input) => {
+    const payload = (input ?? {}) as { enabled?: boolean };
+    trashFirstDehydrate = payload.enabled !== false;
+    return { trashFirstDehydrate };
+  });
+
+  orca.panels.handle('reposhelf.setRespectRecent', async (input) => {
+    const payload = (input ?? {}) as { enabled?: boolean; days?: number };
+    if (typeof payload.days === 'number' && Number.isFinite(payload.days) && payload.days >= 0) {
+      respectRecentDays = Math.floor(payload.days);
+    } else {
+      respectRecentDays = payload.enabled === false ? 0 : 7;
+    }
+    return { respectRecentDays };
+  });
+
   orca.panels.handle('reposhelf.star', async (input): Promise<ActionResult> => {
     const payload = (input ?? {}) as { target?: string; starred?: boolean };
     if (!payload.target) {
@@ -425,25 +482,45 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   });
 
   orca.panels.handle('reposhelf.dehydrate', async (input): Promise<StartJobResult> => {
-    const payload = (input ?? {}) as { target?: string; targetKey?: string };
+    const payload = (input ?? {}) as {
+      target?: string;
+      targetKey?: string;
+      permanent?: boolean;
+      includeHeldBack?: boolean;
+      confirmPlanId?: string;
+    };
     if (!payload.target) {
       return { ok: false, jobId: '', targetKey: '', message: 'Missing target' };
     }
     const target = payload.target;
     const targetKey = payload.targetKey || target;
+    const usePermanent = payload.permanent ?? !trashFirstDehydrate;
+    const activeRecentDays = payload.includeHeldBack ? 0 : respectRecentDays;
     return launchBackgroundJob(
       orca,
       {
         targetKey,
         operation: 'dehydrate',
         targetLabel: target.split('/').pop() || target,
-        initialMessage: `Stripping build artifacts in ${target}...`,
+        initialMessage: usePermanent
+          ? `Permanently removing verified build caches in ${target}...`
+          : `Moving verified build caches to OS Trash in ${target}...`,
         initialPercent: 15,
       },
       async () => {
         const engine = await loadEngine();
-        const res = await engine.executeDehydrate(target);
-        return `Dehydrated ${res.name} (freed ${formatBytes(res.reclaimedBytes)})`;
+        const res = await engine.executeDehydrate(target, {
+          deletionMode: usePermanent ? 'permanent' : 'trash',
+          respectRecentDays: activeRecentDays,
+          includeHeldBack: Boolean(payload.includeHeldBack),
+          confirmPlanId: payload.confirmPlanId,
+        });
+        const modeText = res.deletionMode === 'trash' ? 'moved to OS Trash' : 'permanently deleted';
+        const heldText =
+          res.heldBackArtifacts.length > 0
+            ? `, held back ${res.heldBackArtifacts.length} active cache(s)`
+            : '';
+        return `Dehydrated ${res.name} (${formatBytes(res.reclaimedBytes)} ${modeText}${heldText})`;
       }
     );
   });

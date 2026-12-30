@@ -4,6 +4,24 @@ export type LargeFileStrategy = 'block' | 'release' | 'exclude';
 
 export type SecretStrategy = 'keep-local' | 'vault';
 
+export type DangerTier = 'Safe' | 'Low' | 'Medium' | 'High';
+
+export type DeletionMode = 'trash' | 'permanent';
+
+export interface ArtifactRuleMeta {
+  id: string;
+  dirName: string;
+  matchRelPath?: string;
+  label: string;
+  category: string;
+  danger: DangerTier;
+  whatItIs: string;
+  whatHappensOnDelete: string;
+  rebuildCommand: string;
+  nonGitSafe?: boolean;
+  requiresSiblingFile?: string;
+}
+
 export interface ReleaseAssetRecord {
   relPath: string;
   assetName: string;
@@ -53,6 +71,16 @@ export interface ArtifactEntry {
   relPath: string;
   absPath: string;
   sizeBytes: number;
+  id: string;
+  label: string;
+  category: string;
+  danger: DangerTier;
+  whatItIs: string;
+  whatHappensOnDelete: string;
+  rebuildCommand: string;
+  lastModifiedAt: string | null;
+  heldBack: boolean;
+  heldBackReason?: string | null;
 }
 
 export interface IgnoredFileEntry {
@@ -108,6 +136,10 @@ export interface ProjectInfo {
   branch: string | null;
   sizeBytes: number;
   reclaimableBytes: number;
+  heldBackBytes?: number;
+  heldBackCount?: number;
+  highestDanger?: DangerTier | null;
+  artifacts?: ArtifactEntry[];
   isDirty: boolean;
   dirtySummary: string | null;
   unpushedCount: number;
@@ -124,6 +156,7 @@ export interface ScanSummary {
   totals: {
     totalLocalBytes: number;
     totalReclaimableBytes: number;
+    totalHeldBackBytes?: number;
     activeCount: number;
     dehydratedCount: number;
     shelvedCount: number;
@@ -137,20 +170,46 @@ export interface ScanSummary {
   ghUser: string | null;
 }
 
+export interface TrashedArtifactRecord {
+  relPath: string;
+  trashPath: string;
+  infoPath?: string;
+}
+
 export interface DehydratePlan {
+  planId: string;
+  planHash: string;
+  createdAt: string;
+  expiresAt: string;
+  ttlMs: number;
   targetPath: string;
   name: string;
   isGitRepo: boolean;
   artifacts: ArtifactEntry[];
+  heldBackArtifacts: ArtifactEntry[];
   reclaimBytes: number;
+  heldBackBytes: number;
+  itemCount: number;
+  highestDanger: DangerTier | null;
+  deletionMode: DeletionMode;
+  respectRecentDays: number;
+  selectedRelPaths?: string[];
+  includeHeldBack?: boolean;
 }
 
 export interface DehydrateResult {
   targetPath: string;
   name: string;
   removedArtifacts: ArtifactEntry[];
+  heldBackArtifacts: ArtifactEntry[];
   reclaimedBytes: number;
+  heldBackBytes: number;
   dryRun: boolean;
+  deletionMode: DeletionMode;
+  trashedEntries?: TrashedArtifactRecord[];
+  planId?: string;
+  planHash?: string;
+  highestDanger?: DangerTier | null;
 }
 
 export type ShelveGitAction = 'already-synced' | 'dehydrated-tree' | 'push-branch' | 'create-and-push';

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { URL } from 'node:url';
+import { DEFAULT_RECENT_HOLD_DAYS } from '../artifacts.js';
 import { addWorkspaceRoot, toggleStar } from '../config.js';
 import {
   executeBatchShelve,
@@ -9,10 +10,17 @@ import {
   executeShelve,
   executeWake,
   planBatchShelve,
+  planDehydrate,
   planShelve,
+  resolveLocalProjectPath,
   scanProjects,
 } from '../engine.js';
-import type { BatchOffloadScope, LargeFileStrategy, SecretStrategy } from '../types.js';
+import type {
+  BatchOffloadScope,
+  DeletionMode,
+  LargeFileStrategy,
+  SecretStrategy,
+} from '../types.js';
 
 function parseLargeFileStrategy(val: unknown): LargeFileStrategy {
   return val === 'release' || val === 'exclude' ? val : 'block';
@@ -20,6 +28,19 @@ function parseLargeFileStrategy(val: unknown): LargeFileStrategy {
 
 function parseSecretStrategy(val: unknown): SecretStrategy | undefined {
   return val === 'keep-local' || val === 'vault' ? val : undefined;
+}
+
+function parseDeletionMode(body: Record<string, unknown>): DeletionMode {
+  if (body.permanent === true || body.deletionMode === 'permanent') {
+    return 'permanent';
+  }
+  return 'trash';
+}
+
+function parseOptionalRecentDays(val: unknown, fallback: number): number {
+  if (val === undefined || val === null || val === '') return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
 }
 import { browseGitHubPath } from '../github.js';
 import { listVaults } from '../vault.js';
@@ -99,11 +120,16 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
         const refreshCloud = url.searchParams.get('refresh') === '1';
         const sortParam = url.searchParams.get('sort');
         const sort = sortParam === 'name' || sortParam === 'recent' ? sortParam : 'size';
+        const respectRecentDays = parseOptionalRecentDays(
+          url.searchParams.get('respectRecentDays'),
+          0
+        );
         const summary = await scanProjects({
           roots: activeRoots,
           includeCloud: options.includeCloud,
           refreshCloud,
           sort,
+          respectRecentDays,
         });
         sendJson(res, 200, summary);
         return;
@@ -159,11 +185,20 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
         }
 
         if (url.pathname === '/api/dehydrate/all/start') {
+          const deletionMode = parseDeletionMode(body);
+          const includeHeldBack = Boolean(body.includeHeldBack);
+          const respectRecentDays = parseOptionalRecentDays(
+            body.respectRecentDays,
+            includeHeldBack ? 0 : DEFAULT_RECENT_HOLD_DAYS
+          );
           const job = createJob();
           void (async () => {
             try {
               const result = await executeDehydrateAll({
                 roots: activeRoots,
+                deletionMode,
+                respectRecentDays,
+                includeHeldBack,
                 onEvent: (ev) => job.emit(ev),
               });
               job.finish({ type: 'done', result });
@@ -176,11 +211,47 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
         }
 
         if (url.pathname === '/api/dehydrate/all') {
+          const deletionMode = parseDeletionMode(body);
+          const includeHeldBack = Boolean(body.includeHeldBack);
+          const respectRecentDays = parseOptionalRecentDays(
+            body.respectRecentDays,
+            includeHeldBack ? 0 : DEFAULT_RECENT_HOLD_DAYS
+          );
           const result = await executeDehydrateAll({
             dryRun: Boolean(body.dryRun),
             roots: activeRoots,
+            deletionMode,
+            respectRecentDays,
+            includeHeldBack,
           });
           sendJson(res, 200, result);
+          return;
+        }
+
+        if (url.pathname === '/api/dehydrate/plan') {
+          const target = String(body.target ?? '');
+          if (!target) {
+            sendJson(res, 400, { error: 'Missing target' });
+            return;
+          }
+          const resolved = await resolveLocalProjectPath(target, activeRoots);
+          const deletionMode = parseDeletionMode(body);
+          const includeHeldBack = Boolean(body.includeHeldBack);
+          const respectRecentDays = parseOptionalRecentDays(
+            body.respectRecentDays,
+            includeHeldBack ? 0 : DEFAULT_RECENT_HOLD_DAYS
+          );
+          const selectedRelPaths = Array.isArray(body.selectedRelPaths)
+            ? body.selectedRelPaths.map(String)
+            : undefined;
+          const plan = await planDehydrate(resolved, {
+            deletionMode,
+            respectRecentDays,
+            includeHeldBack,
+            selectedRelPaths,
+            persistPlan: true,
+          });
+          sendJson(res, 200, plan);
           return;
         }
 
@@ -267,9 +338,26 @@ export async function startUiServer(options: UiServerOptions = {}): Promise<UiSe
             sendJson(res, 400, { error: 'Missing target' });
             return;
           }
+          const deletionMode = parseDeletionMode(body);
+          const confirmPlanId =
+            typeof body.confirmPlanId === 'string' && body.confirmPlanId.trim()
+              ? body.confirmPlanId.trim()
+              : typeof body.planId === 'string' && body.planId.trim()
+                ? body.planId.trim()
+                : undefined;
+          const includeHeldBack = Boolean(body.includeHeldBack);
+          const respectRecentDays = parseOptionalRecentDays(body.respectRecentDays, 0);
+          const selectedRelPaths = Array.isArray(body.selectedRelPaths)
+            ? body.selectedRelPaths.map(String)
+            : undefined;
           const result = await executeDehydrate(target, {
             dryRun: Boolean(body.dryRun),
             roots: activeRoots,
+            deletionMode,
+            respectRecentDays,
+            includeHeldBack,
+            selectedRelPaths,
+            confirmPlanId,
           });
           sendJson(res, 200, result);
           return;

@@ -28,6 +28,8 @@ const AGENT_WORKTREE_CONTAINERS: &[&str] = &[
 
 const REBUILDABLE_DIR_NAMES: &[&str] = &[
     "node_modules",
+    ".pnpm-store",
+    ".bun",
     ".venv",
     "venv",
     "target",
@@ -47,6 +49,10 @@ const REBUILDABLE_DIR_NAMES: &[&str] = &[
     ".gradle",
     "Pods",
     "DerivedData",
+    ".dart_tool",
+    "zig-cache",
+    ".zig-cache",
+    ".terraform",
     "coverage",
     ".tox",
     ".nox",
@@ -60,8 +66,12 @@ const REBUILDABLE_DIR_NAMES: &[&str] = &[
     "dist-test",
 ];
 
+const REBUILDABLE_REL_PATHS: &[&str] = &["vendor/bundle"];
+
 const NON_GIT_REBUILDABLE_DIR_NAMES: &[&str] = &[
     "node_modules",
+    ".pnpm-store",
+    ".bun",
     ".venv",
     "venv",
     "__pycache__",
@@ -70,14 +80,27 @@ const NON_GIT_REBUILDABLE_DIR_NAMES: &[&str] = &[
     ".ruff_cache",
     ".next",
     ".nuxt",
+    ".svelte-kit",
+    ".astro",
     ".turbo",
     ".parcel-cache",
     ".vite",
+    ".angular",
     "Pods",
+    "DerivedData",
+    ".dart_tool",
+    "zig-cache",
+    ".zig-cache",
 ];
 
 fn is_rebuildable_name(name: &str) -> bool {
     REBUILDABLE_DIR_NAMES.contains(&name)
+}
+
+fn is_rebuildable_rel_path(rel_path: &str) -> bool {
+    REBUILDABLE_REL_PATHS
+        .iter()
+        .any(|p| rel_path == *p || rel_path.ends_with(&format!("/{p}")))
 }
 
 fn is_non_git_rebuildable_name(name: &str) -> bool {
@@ -123,10 +146,19 @@ fn entry_allocated_bytes(meta: &fs::Metadata, _seen_inodes: &mut HashSet<(u64, u
     meta.len()
 }
 
-fn dir_size_bytes(root: &Path) -> u64 {
+fn dir_size_and_latest_mtime(root: &Path) -> (u64, Option<u128>) {
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
     let mut stack = vec![root.to_path_buf()];
     let mut total: u64 = 0;
+    let mut latest_ms: u128 = 0;
+
+    if let Ok(root_meta) = fs::symlink_metadata(root) {
+        if let Ok(modified) = root_meta.modified() {
+            if let Ok(dur) = modified.duration_since(UNIX_EPOCH) {
+                latest_ms = latest_ms.max(dur.as_millis());
+            }
+        }
+    }
 
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -139,6 +171,11 @@ fn dir_size_bytes(root: &Path) -> u64 {
             if meta.file_type().is_symlink() {
                 continue;
             }
+            if let Ok(modified) = meta.modified() {
+                if let Ok(dur) = modified.duration_since(UNIX_EPOCH) {
+                    latest_ms = latest_ms.max(dur.as_millis());
+                }
+            }
             if meta.is_dir() {
                 total = total.saturating_add(entry_allocated_bytes(&meta, &mut seen));
                 stack.push(entry.path());
@@ -147,7 +184,11 @@ fn dir_size_bytes(root: &Path) -> u64 {
             }
         }
     }
-    total
+    (total, if latest_ms > 0 { Some(latest_ms) } else { None })
+}
+
+fn dir_size_bytes(root: &Path) -> u64 {
+    dir_size_and_latest_mtime(root).0
 }
 
 fn is_stub_dir(dir: &Path) -> bool {
@@ -402,6 +443,7 @@ struct ArtifactCandidate {
     rel_path: String,
     abs_path: String,
     size_bytes: u64,
+    mtime_ms: Option<u128>,
 }
 
 struct OversizedCandidate {
@@ -461,7 +503,7 @@ fn scan_repo_internals(
 
                 if !in_rebuildable && depth <= 4 {
                     let is_art = if is_git {
-                        is_rebuildable_name(&name)
+                        is_rebuildable_name(&name) || is_rebuildable_rel_path(&rel_path)
                     } else if is_non_git_rebuildable_name(&name) {
                         true
                     } else if name == "target" {
@@ -471,12 +513,13 @@ fn scan_repo_internals(
                     };
 
                     if is_art {
-                        let art_size = dir_size_bytes(&entry.path());
+                        let (art_size, art_mtime) = dir_size_and_latest_mtime(&entry.path());
                         total_bytes = total_bytes.saturating_add(art_size);
                         artifacts.push(ArtifactCandidate {
                             rel_path,
                             abs_path: entry.path().to_string_lossy().into_owned(),
                             size_bytes: art_size,
+                            mtime_ms: art_mtime,
                         });
                         continue;
                     }
@@ -569,10 +612,13 @@ fn cmd_scan_workspace(args: &[String]) {
                 .iter()
                 .map(|a| {
                     format!(
-                        "{{\"relPath\":{},\"absPath\":{},\"sizeBytes\":{}}}",
+                        "{{\"relPath\":{},\"absPath\":{},\"sizeBytes\":{},\"mtimeMs\":{}}}",
                         json_escape(&a.rel_path),
                         json_escape(&a.abs_path),
-                        a.size_bytes
+                        a.size_bytes,
+                        a.mtime_ms
+                            .map(|m| m.to_string())
+                            .unwrap_or_else(|| "null".to_string())
                     )
                 })
                 .collect::<Vec<_>>()
@@ -682,5 +728,95 @@ fn main() {
             eprintln!("Unknown subcommand: {other}");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("reposhelf-fast-test-{label}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn scanner_source_has_zero_write_or_delete_syscalls() {
+        let src = include_str!("main.rs");
+        let prod_code = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("missing test module marker");
+        for forbidden in [
+            "remove_file",
+            "remove_dir",
+            "remove_dir_all",
+            "fs::write",
+            "File::create",
+            "create_dir",
+            "fs::rename",
+            "OpenOptions",
+            "set_permissions",
+        ] {
+            assert!(
+                !prod_code.contains(forbidden),
+                "Read-only Rust scanner must never call {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_expanded_artifacts_including_vendor_bundle_and_skips_symlinks() {
+        let root = make_temp_dir("artifacts");
+        let outside = make_temp_dir("outside");
+        fs::write(outside.join("secret.txt"), "do not scan or touch").unwrap();
+
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        fs::write(root.join("node_modules/pkg/index.js"), "module.exports = 1;").unwrap();
+        fs::create_dir_all(root.join(".pnpm-store")).unwrap();
+        fs::write(root.join(".pnpm-store/store.bin"), "store").unwrap();
+        fs::create_dir_all(root.join("vendor/bundle/ruby")).unwrap();
+        fs::write(root.join("vendor/bundle/ruby/gem.rb"), "gem").unwrap();
+        fs::create_dir_all(root.join("zig-cache")).unwrap();
+        fs::write(root.join("zig-cache/obj.o"), "obj").unwrap();
+        fs::create_dir_all(root.join(".terraform/providers")).unwrap();
+        fs::write(root.join(".terraform/providers/p.bin"), "tf").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join(".cache")).unwrap();
+        }
+
+        let (_total, artifacts, _oversized) = scan_repo_internals(&root, true, 95 * 1024 * 1024);
+        let rels: HashSet<String> = artifacts.iter().map(|a| a.rel_path.clone()).collect();
+        assert!(rels.contains("node_modules"));
+        assert!(rels.contains(".pnpm-store"));
+        assert!(rels.contains("vendor/bundle"));
+        assert!(rels.contains("zig-cache"));
+        assert!(rels.contains(".terraform"));
+        #[cfg(unix)]
+        assert!(
+            !rels.contains(".cache"),
+            "symlinked artifact directory must be skipped"
+        );
+        for art in &artifacts {
+            assert!(art.mtime_ms.is_some(), "expected mtime_ms for {}", art.rel_path);
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn json_escape_handles_quotes_and_control_chars() {
+        assert_eq!(json_escape("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
+        assert_eq!(json_escape("\u{0007}"), "\"\\u0007\"");
     }
 }

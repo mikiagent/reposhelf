@@ -456,6 +456,67 @@ export function renderDashboardHtml(sessionToken: string): string {
     .badge.dehydrated { background: rgba(56, 189, 248, 0.14); color: var(--cyan); }
     .badge.shelved { background: rgba(245, 185, 66, 0.14); color: var(--yellow); }
     .badge.cloud { background: rgba(138, 148, 168, 0.14); color: var(--muted); }
+    .danger-badge {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      display: inline-block;
+    }
+    .danger-badge.safe { background: rgba(61, 214, 140, 0.16); color: var(--green); }
+    .danger-badge.low { background: rgba(56, 189, 248, 0.16); color: var(--cyan); }
+    .danger-badge.medium { background: rgba(245, 185, 66, 0.16); color: var(--yellow); }
+    .danger-badge.high { background: rgba(248, 113, 113, 0.18); color: var(--red); }
+    .held-pill {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(245, 185, 66, 0.12);
+      border: 1px solid rgba(245, 185, 66, 0.35);
+      color: var(--yellow);
+    }
+    .artifact-diag-card {
+      background: #0c0f17;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 8px;
+      font-size: 12px;
+    }
+    .artifact-diag-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 4px;
+    }
+    .artifact-diag-detail {
+      color: var(--muted);
+      margin: 3px 0;
+      line-height: 1.4;
+    }
+    .artifact-diag-cmd {
+      margin-top: 5px;
+      font-size: 11px;
+      color: var(--cyan);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .plan-meta-box {
+      background: #0e1320;
+      border: 1px solid #263147;
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-size: 12px;
+      margin-bottom: 10px;
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
     .size-col {
       font-variant-numeric: tabular-nums;
       font-size: 13px;
@@ -705,15 +766,15 @@ export function renderDashboardHtml(sessionToken: string): string {
 
     <section class="guide-strip" aria-label="How RepoShelf actions work">
       <div class="guide-card">
-        <strong>Dehydrate — Local Cache Cleanup</strong><br>
-        Deletes only gitignored rebuildable caches (<code>node_modules</code>, <code>target</code>, <code>.next</code>, <code>Pods</code>, <code>.venv</code>). Keeps all source code, <code>.git</code>, and <code>.env</code> keys intact — never touches GitHub.
+        <strong>Dehydrate: Reversible Local Cache Cleanup</strong><br>
+        Moves only gitignored rebuildable caches (<code>node_modules</code>, <code>target</code>, <code>.next</code>, <code>Pods</code>, <code>.venv</code>) to OS Trash by default, with 4-tier risk badges and 7-day active cache holdback. Keeps source code, <code>.git</code>, and <code>.env</code> keys intact.
       </div>
       <div class="guide-card">
-        <strong>Shelve — Offload to GitHub</strong><br>
-        Pushes code + uncommitted WIP (<code>REPOSHELF_HANDOFF.md</code>) to a private <code>dehydrated/...</code> branch, verifies remote SHA, and frees SSD space. <code>.env</code>/<code>.p8</code> keys stay local — never uploaded.
+        <strong>Shelve: Offload to GitHub</strong><br>
+        Pushes code + uncommitted WIP (<code>REPOSHELF_HANDOFF.md</code>) to a private <code>dehydrated/...</code> branch, verifies remote SHA, and frees SSD space. <code>.env</code>/<code>.p8</code> keys stay local and are never uploaded.
       </div>
       <div class="guide-card">
-        <strong>Wake — Restore on Demand</strong><br>
+        <strong>Wake: Restore on Demand</strong><br>
         Restores a shelved or cloud repo via fast partial clone, replays uncommitted WIP, and merges your local keys back into the folder.
       </div>
     </section>
@@ -820,7 +881,7 @@ export function renderDashboardHtml(sessionToken: string): string {
         refreshBtn.innerHTML = '<span class="btn-spinner"></span>Refreshing…';
       }
       try {
-        const res = await fetch('/api/projects?sort=' + encodeURIComponent(state.sort) + (refresh ? '&refresh=1' : ''));
+        const res = await fetch('/api/projects?respectRecentDays=7&sort=' + encodeURIComponent(state.sort) + (refresh ? '&refresh=1' : ''));
         state.data = await res.json();
         sortProjectsInMemory();
         render();
@@ -1342,10 +1403,16 @@ export function renderDashboardHtml(sessionToken: string): string {
       btn.disabled = true;
       btn.textContent = 'Starting…';
       try {
-        const { jobId } = await apiPost('/api/dehydrate/all/start', {});
-        openLiveJobModal('Dehydrating Rebuildable Bloat', jobId, async (ev) => {
+        const { jobId } = await apiPost('/api/dehydrate/all/start', {
+          deletionMode: 'trash',
+          respectRecentDays: 7
+        });
+        openLiveJobModal('Dehydrating Stale Build Bloat (OS Trash)', jobId, async (ev) => {
           if (ev.result) {
-            showBanner('Dehydrated ' + ev.result.count + ' repo(s) — reclaimed ' + fmtBytes(ev.result.totalReclaimedBytes), 'ok');
+            const heldMsg = ev.result.heldBackCount > 0
+              ? ' (' + ev.result.heldBackCount + ' recent <7d cache(s) held back safely)'
+              : '';
+            showBanner('Dehydrated ' + ev.result.count + ' repo(s) to OS Trash: reclaimed ' + fmtBytes(ev.result.totalReclaimedBytes) + heldMsg, 'ok');
           }
           await loadProjects();
         });
@@ -1579,19 +1646,133 @@ export function renderDashboardHtml(sessionToken: string): string {
       ]);
     }
 
-    async function handleDehydrate(p, btn) {
-      const orig = btn.textContent;
-      btn.disabled = true;
-      btn.innerHTML = '<span class="btn-spinner"></span>Dehydrating…';
+    function dangerBadgeHtml(danger) {
+      if (!danger) return '';
+      const cls = String(danger).toLowerCase();
+      return '<span class="danger-badge ' + esc(cls) + '">' + esc(danger) + '</span>';
+    }
+
+    function renderArtifactDiagCards(items, isHeldBackSection) {
+      if (!items || items.length === 0) return '';
+      return items.map((art) => (
+        '<div class="artifact-diag-card">' +
+          '<div class="artifact-diag-head">' +
+            '<div>' +
+              dangerBadgeHtml(art.danger) + ' ' +
+              '<strong><code>' + esc(art.relPath) + '</code></strong> ' +
+              '<span style="color:var(--muted)">(' + esc(art.label) + ')</span>' +
+              (isHeldBackSection ? ' <span class="held-pill">Held back (&lt;7d)</span>' : '') +
+            '</div>' +
+            '<strong style="font-variant-numeric:tabular-nums;">' + fmtBytes(art.sizeBytes) + '</strong>' +
+          '</div>' +
+          '<div class="artifact-diag-detail"><strong>What it is:</strong> ' + esc(art.whatItIs) + '</div>' +
+          '<div class="artifact-diag-detail"><strong>On delete:</strong> ' + esc(art.whatHappensOnDelete) + '</div>' +
+          (art.heldBackReason ? '<div class="artifact-diag-detail" style="color:var(--yellow)">' + esc(art.heldBackReason) + '</div>' : '') +
+          '<div class="artifact-diag-cmd">Rebuild: ' + esc(art.rebuildCommand) + '</div>' +
+        '</div>'
+      )).join('');
+    }
+
+    async function renderDehydrateModal(p, opts = { deletionMode: 'trash', includeHeldBack: false }) {
+      const mode = opts.deletionMode === 'permanent' ? 'permanent' : 'trash';
+      const includeHeldBack = Boolean(opts.includeHeldBack);
+      openModal(
+        'Dehydrate ' + p.name,
+        '<p style="color:var(--muted)"><span class="btn-spinner"></span>Building confirmed dehydrate plan &amp; verifying git-tracked files…</p>',
+        [{ label: 'Cancel', onClick: closeModal }]
+      );
+
+      let plan;
       try {
-        const res = await apiPost('/api/dehydrate', { target: p.localPath });
-        showBanner('Dehydrated ' + p.name + ' (' + fmtBytes(res.reclaimedBytes) + ' freed)', 'ok');
-        await loadProjects();
+        plan = await apiPost('/api/dehydrate/plan', {
+          target: p.localPath,
+          deletionMode: mode,
+          respectRecentDays: includeHeldBack ? 0 : 7,
+          includeHeldBack
+        });
       } catch (err) {
-        showBanner('Dehydrate failed: ' + err.message, 'error');
-        btn.disabled = false;
-        btn.textContent = orig;
+        closeModal();
+        showBanner('Dehydrate plan failed: ' + err.message, 'error');
+        return;
       }
+
+      const eligibleHtml = plan.artifacts.length > 0
+        ? '<p style="font-size:12px;color:var(--muted);margin:8px 0 6px;"><strong>Selected for dehydration (' + plan.artifacts.length + '):</strong></p>' +
+          renderArtifactDiagCards(plan.artifacts, false)
+        : '<p style="font-size:12px;color:var(--muted);">No stale caches eligible right now. Recently modified caches below are held back for safety.</p>';
+
+      const heldHtml = plan.heldBackArtifacts.length > 0
+        ? '<p style="font-size:12px;color:var(--yellow);margin:10px 0 6px;"><strong>Held Back (&lt;7 days active, excluded from totals):</strong> ' +
+          plan.heldBackArtifacts.length + ' item(s), ' + fmtBytes(plan.heldBackBytes) + '</p>' +
+          renderArtifactDiagCards(plan.heldBackArtifacts, true)
+        : '';
+
+      const planMetaHtml =
+        '<div class="plan-meta-box">' +
+          '<div><strong>Plan:</strong> <code>' + esc(plan.planId) + '</code> (hash <code>' + esc(plan.planHash.slice(0, 12)) + '</code>, 15m TTL)</div>' +
+          '<div><strong>Highest risk:</strong> ' + (plan.highestDanger ? dangerBadgeHtml(plan.highestDanger) : '<span style="color:var(--muted)">None</span>') + ' · <strong>' + fmtBytes(plan.reclaimBytes) + '</strong></div>' +
+        '</div>';
+
+      const controlsHtml =
+        '<div style="margin:10px 0 6px;">' +
+          '<label for="dehydrateModeSelect" style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px;">Deletion Mode</label>' +
+          '<select id="dehydrateModeSelect" style="width:100%;">' +
+            '<option value="trash" ' + (mode === 'trash' ? 'selected' : '') + '>Move to OS Trash (Reversible, Recommended)</option>' +
+            '<option value="permanent" ' + (mode === 'permanent' ? 'selected' : '') + '>Permanent Delete (Faster, cannot undo)</option>' +
+          '</select>' +
+        '</div>' +
+        (plan.heldBackArtifacts.length > 0 || includeHeldBack
+          ? '<label class="check-row"><input type="checkbox" id="dehydrateIncludeRecent" ' + (includeHeldBack ? 'checked' : '') + ' /> Include caches modified within the last 7 days</label>'
+          : '');
+
+      const body =
+        '<p style="color:var(--muted);font-size:12px;margin-top:0;">Source code, <code>.git</code>, and <code>.env</code>/<code>.p8</code> keys are strictly protected by canonical path &amp; symlink guards.</p>' +
+        planMetaHtml +
+        controlsHtml +
+        eligibleHtml +
+        heldHtml;
+
+      openModal('Dehydrate Plan: ' + p.name, body, [
+        { label: 'Cancel', onClick: closeModal },
+        {
+          label: (mode === 'trash' ? 'Move ' : 'Permanently Delete ') + plan.itemCount + ' Item(s) (' + fmtBytes(plan.reclaimBytes) + ')',
+          id: 'confirmDehydrateBtn',
+          className: mode === 'permanent' ? 'warn' : 'primary',
+          disabled: plan.itemCount === 0,
+          onClick: async () => {
+            const confirmBtn = document.getElementById('confirmDehydrateBtn');
+            confirmBtn.disabled = true;
+            confirmBtn.textContent = mode === 'trash' ? 'Moving to Trash…' : 'Deleting…';
+            try {
+              const res = await apiPost('/api/dehydrate', {
+                target: p.localPath,
+                planId: plan.planId,
+                deletionMode: mode
+              });
+              closeModal();
+              const modeLabel = res.deletionMode === 'trash' ? 'moved to OS Trash' : 'permanently deleted';
+              showBanner('Dehydrated ' + p.name + ' (' + fmtBytes(res.reclaimedBytes) + ' ' + modeLabel + ')', 'ok');
+              await loadProjects();
+            } catch (err) {
+              closeModal();
+              showBanner('Dehydrate failed: ' + err.message, 'error');
+            }
+          }
+        }
+      ]);
+
+      const modeEl = document.getElementById('dehydrateModeSelect');
+      if (modeEl) {
+        modeEl.onchange = () => renderDehydrateModal(p, { deletionMode: modeEl.value, includeHeldBack });
+      }
+      const incEl = document.getElementById('dehydrateIncludeRecent');
+      if (incEl) {
+        incEl.onchange = () => renderDehydrateModal(p, { deletionMode: mode, includeHeldBack: incEl.checked });
+      }
+    }
+
+    async function handleDehydrate(p) {
+      await renderDehydrateModal(p, { deletionMode: 'trash', includeHeldBack: false });
     }
 
     async function renderShelveModal(p, opts = { createRepo: true, force: false, largeFileStrategy: 'block', secretStrategy: 'keep-local' }) {
@@ -1891,11 +2072,18 @@ export function renderDashboardHtml(sessionToken: string): string {
           : (p.isWorktree ? '<span class="pill wt">WORKTREE</span>' : '');
         const noGitPill = !p.isGitRepo ? '<span class="pill">NO GIT</span>' : '';
 
+        const dangerPill = p.highestDanger && (p.reclaimableBytes > 0 || (p.heldBackCount || 0) > 0)
+          ? dangerBadgeHtml(p.highestDanger)
+          : '';
+        const heldPill = (p.heldBackCount || 0) > 0
+          ? '<span class="held-pill" title="Modified within the last 7 days; excluded from bulk dehydrate">' + p.heldBackCount + ' recent held back (' + fmtBytes(p.heldBackBytes || 0) + ')</span>'
+          : '';
+
         row.innerHTML =
           '<div>' +
             '<div class="project-title">' +
               '<button class="star-btn ' + (p.starred ? 'starred' : '') + '" title="' + (p.starred ? 'Unstar' : 'Star as important') + '">' + (p.starred ? '★' : '☆') + '</button>' +
-              esc(p.name) + wtPill + noGitPill + ghLinkHtml +
+              esc(p.name) + wtPill + noGitPill + dangerPill + heldPill + ghLinkHtml +
             '</div>' +
             '<div class="project-meta">' + esc(metaParts.join(' · ') || 'local folder') + '</div>' +
           '</div>' +
@@ -1903,6 +2091,7 @@ export function renderDashboardHtml(sessionToken: string): string {
           '<div class="size-col">' +
             (p.sizeBytes > 0 ? fmtBytes(p.sizeBytes) : '—') +
             (p.reclaimableBytes > 0 ? '<div class="bloat">-' + fmtBytes(p.reclaimableBytes) + ' bloat</div>' : '') +
+            ((p.heldBackBytes || 0) > 0 ? '<div style="color:var(--yellow);font-size:11px;">' + fmtBytes(p.heldBackBytes) + ' held (&lt;7d)</div>' : '') +
           '</div>' +
           '<div class="actions"></div>';
 
@@ -1910,11 +2099,11 @@ export function renderDashboardHtml(sessionToken: string): string {
         starBtn.addEventListener('click', () => handleToggleStar(p.localPath || p.repoKey, !p.starred));
 
         const actions = row.querySelector('.actions');
-        if (p.localPath && p.reclaimableBytes > 0 && p.state !== 'shelved') {
+        if (p.localPath && (p.reclaimableBytes > 0 || (p.heldBackCount || 0) > 0) && p.state !== 'shelved') {
           const btn = document.createElement('button');
           btn.textContent = 'Dehydrate';
-          btn.title = 'Delete only gitignored build/dependency caches (node_modules, target, .next). Keeps code, .git, and .env keys local.';
-          btn.onclick = () => handleDehydrate(p, btn);
+          btn.title = 'Review plain-English risk diagnostics, rebuild commands, and move stale caches to OS Trash.';
+          btn.onclick = () => handleDehydrate(p);
           actions.appendChild(btn);
         }
         if (p.localPath && (p.state === 'active' || p.state === 'dehydrated')) {

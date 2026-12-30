@@ -237,7 +237,25 @@ export async function createAndPushWipSnapshot(
     }
     commitArgs.push('-m', message);
 
-    const commitRes = await execFileAsync('git', commitArgs, { cwd: repoPath });
+    const commitEnv: NodeJS.ProcessEnv = { ...process.env };
+    const [nameCfg, emailCfg] = await Promise.all([
+      tryExecFile('git', ['config', '--get', 'user.name'], { cwd: repoPath }),
+      tryExecFile('git', ['config', '--get', 'user.email'], { cwd: repoPath }),
+    ]);
+    if ((!nameCfg.ok || !nameCfg.stdout.trim()) && !commitEnv.GIT_AUTHOR_NAME) {
+      commitEnv.GIT_AUTHOR_NAME = 'RepoShelf Snapshot';
+    }
+    if ((!nameCfg.ok || !nameCfg.stdout.trim()) && !commitEnv.GIT_COMMITTER_NAME) {
+      commitEnv.GIT_COMMITTER_NAME = 'RepoShelf Snapshot';
+    }
+    if ((!emailCfg.ok || !emailCfg.stdout.trim()) && !commitEnv.GIT_AUTHOR_EMAIL) {
+      commitEnv.GIT_AUTHOR_EMAIL = 'reposhelf@localhost';
+    }
+    if ((!emailCfg.ok || !emailCfg.stdout.trim()) && !commitEnv.GIT_COMMITTER_EMAIL) {
+      commitEnv.GIT_COMMITTER_EMAIL = 'reposhelf@localhost';
+    }
+
+    const commitRes = await execFileAsync('git', commitArgs, { cwd: repoPath, env: commitEnv });
     const wipSha = commitRes.stdout.trim();
 
     await execFileAsync('git', ['push', remote, `${wipSha}:${wipRef}`], { cwd: repoPath });

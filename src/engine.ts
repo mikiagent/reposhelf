@@ -4,15 +4,29 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   classifyIgnoredFiles,
+  DEFAULT_RECENT_HOLD_DAYS,
   detectInstallCommand,
+  enrichRawArtifacts,
   filterTrackedArtifactCandidates,
   findOversizedFiles,
   findRebuildableArtifacts,
   findUntrackedVaultCandidates,
   getDirectorySize,
   getSystemDiskInfo,
+  highestDangerTier,
   REBUILDABLE_DIR_NAMES,
 } from './artifacts.js';
+import {
+  assertSafeArtifactTarget,
+  computeDehydratePlanHash,
+  deleteDehydratePlan,
+  generatePlanId,
+  loadDehydratePlan,
+  moveToTrash,
+  PLAN_TTL_MS,
+  saveDehydratePlan,
+  validateConfirmedPlan,
+} from './safety.js';
 import {
   discoverDefaultRoots,
   isProjectStarred,
@@ -69,6 +83,7 @@ import type {
   BatchShelveResult,
   DehydratePlan,
   DehydrateResult,
+  DeletionMode,
   GitInspection,
   IgnoredFileEntry,
   LargeFileStrategy,
@@ -84,6 +99,7 @@ import type {
   ShelvePlan,
   ShelveResult,
   StubManifest,
+  TrashedArtifactRecord,
   VaultSummary,
   WakeOptions,
   WakeResult,
@@ -295,7 +311,10 @@ export async function scanProjects(options: {
   refreshCloud?: boolean;
   maxDepth?: number;
   sort?: 'size' | 'name' | 'recent';
+  respectRecentDays?: number;
 } = {}): Promise<ScanSummary> {
+  const respectRecentDays = Math.max(0, Number(options.respectRecentDays ?? 0));
+  const scanNowMs = Date.now();
   const config = await loadConfig();
   let rootSpecs: RootSpec[];
   let usingExplicitRoots = false;
@@ -381,18 +400,30 @@ export async function scanProjects(options: {
       const [sizeBytes, artifacts, lastModifiedAt] = target.rust
         ? [
             target.rust.sizeBytes,
-            target.rust.artifacts,
+            await enrichRawArtifacts(target.rust.artifacts, {
+              respectRecentDays,
+              nowMs: scanNowMs,
+            }),
             target.rust.mtimeMs ? new Date(target.rust.mtimeMs).toISOString() : null,
           ]
         : await Promise.all([
             getDirectorySize(fullPath),
-            findRebuildableArtifacts(fullPath, { isGitRepo: false }),
+            findRebuildableArtifacts(fullPath, {
+              isGitRepo: false,
+              respectRecentDays,
+              nowMs: scanNowMs,
+            }),
             fs.stat(fullPath).then((s) => s.mtime.toISOString()).catch(() => null),
           ]);
-      const reclaimableBytes = artifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
+      const eligibleArtifacts = artifacts.filter((a) => !a.heldBack);
+      const heldBackArtifacts = artifacts.filter((a) => a.heldBack);
+      const reclaimableBytes = eligibleArtifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
+      const heldBackBytes = heldBackArtifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
       const regEntry = registry.entries[repoKey];
       const state: RepoState =
-        regEntry?.state === 'dehydrated' && reclaimableBytes === 0 ? 'dehydrated' : 'active';
+        regEntry?.state === 'dehydrated' && reclaimableBytes === 0 && heldBackBytes === 0
+          ? 'dehydrated'
+          : 'active';
 
       return {
         id: repoKey,
@@ -409,6 +440,12 @@ export async function scanProjects(options: {
         branch: null,
         sizeBytes,
         reclaimableBytes,
+        heldBackBytes,
+        heldBackCount: heldBackArtifacts.length,
+        highestDanger: highestDangerTier(
+          eligibleArtifacts.length > 0 ? eligibleArtifacts : artifacts
+        ),
+        artifacts,
         isDirty: false,
         dirtySummary: null,
         unpushedCount: 0,
@@ -441,18 +478,30 @@ export async function scanProjects(options: {
     const [sizeBytes, artifacts, lastModifiedAt] = target.rust
       ? [
           target.rust.sizeBytes,
-          await filterTrackedArtifactCandidates(fullPath, target.rust.artifacts),
+          await enrichRawArtifacts(
+            await filterTrackedArtifactCandidates(fullPath, target.rust.artifacts),
+            { respectRecentDays, nowMs: scanNowMs }
+          ),
           target.rust.mtimeMs ? new Date(target.rust.mtimeMs).toISOString() : null,
         ]
       : await Promise.all([
           getDirectorySize(fullPath),
-          findRebuildableArtifacts(fullPath, { isGitRepo: true }),
+          findRebuildableArtifacts(fullPath, {
+            isGitRepo: true,
+            respectRecentDays,
+            nowMs: scanNowMs,
+          }),
           fs.stat(fullPath).then((s) => s.mtime.toISOString()).catch(() => null),
         ]);
-    const reclaimableBytes = artifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
+    const eligibleArtifacts = artifacts.filter((a) => !a.heldBack);
+    const heldBackArtifacts = artifacts.filter((a) => a.heldBack);
+    const reclaimableBytes = eligibleArtifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
+    const heldBackBytes = heldBackArtifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
     const regEntry = registry.entries[repoKey];
     const state: RepoState =
-      regEntry?.state === 'dehydrated' && reclaimableBytes === 0 ? 'dehydrated' : 'active';
+      regEntry?.state === 'dehydrated' && reclaimableBytes === 0 && heldBackBytes === 0
+        ? 'dehydrated'
+        : 'active';
     const vault = vaultMap.get(repoKey);
 
     return {
@@ -471,6 +520,12 @@ export async function scanProjects(options: {
       branch: git.branch,
       sizeBytes,
       reclaimableBytes,
+      heldBackBytes,
+      heldBackCount: heldBackArtifacts.length,
+      highestDanger: highestDangerTier(
+        eligibleArtifacts.length > 0 ? eligibleArtifacts : artifacts
+      ),
+      artifacts,
       isDirty: git.isDirty,
       dirtySummary: formatDirtySummary(git.stagedCount, git.modifiedCount, git.untrackedCount),
       unpushedCount: git.unpushedCount,
@@ -624,6 +679,7 @@ export async function scanProjects(options: {
   const totals = {
     totalLocalBytes: projects.reduce((acc, p) => acc + p.sizeBytes, 0),
     totalReclaimableBytes: projects.reduce((acc, p) => acc + p.reclaimableBytes, 0),
+    totalHeldBackBytes: projects.reduce((acc, p) => acc + (p.heldBackBytes ?? 0), 0),
     activeCount: projects.filter((p) => p.state === 'active').length,
     dehydratedCount: projects.filter((p) => p.state === 'dehydrated').length,
     shelvedCount: projects.filter((p) => p.state === 'shelved').length,
@@ -675,35 +731,191 @@ export async function resolveLocalProjectPath(
   throw new Error(`Could not find project directory "${target}".`);
 }
 
-export async function planDehydrate(targetPath: string): Promise<DehydratePlan> {
+export interface PlanDehydrateOptions {
+  deletionMode?: DeletionMode;
+  permanent?: boolean;
+  respectRecentDays?: number;
+  includeHeldBack?: boolean;
+  selectedRelPaths?: string[];
+  persistPlan?: boolean;
+  ttlMs?: number;
+  nowMs?: number;
+}
+
+export async function planDehydrate(
+  targetPath: string,
+  options: PlanDehydrateOptions = {}
+): Promise<DehydratePlan> {
   const resolved = path.resolve(targetPath);
   const stat = await fs.stat(resolved).catch(() => null);
   if (!stat || !stat.isDirectory()) {
     throw new Error(`Not a directory: ${resolved}`);
   }
   const isGit = await isGitRepository(resolved);
-  const artifacts = await findRebuildableArtifacts(resolved, { isGitRepo: isGit });
+  const respectRecentDays = Math.max(0, Number(options.respectRecentDays ?? 0));
+  const nowMs = options.nowMs ?? Date.now();
+  const deletionMode: DeletionMode = options.permanent
+    ? 'permanent'
+    : (options.deletionMode ?? 'trash');
+
+  const allArtifacts = await findRebuildableArtifacts(resolved, {
+    isGitRepo: isGit,
+    respectRecentDays,
+    nowMs,
+  });
+
+  const selectedSet =
+    options.selectedRelPaths && options.selectedRelPaths.length > 0
+      ? new Set(options.selectedRelPaths.map((p) => p.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')))
+      : null;
+
+  const artifacts: ArtifactEntry[] = [];
+  const heldBackArtifacts: ArtifactEntry[] = [];
+
+  for (const art of allArtifacts) {
+    const norm = art.relPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (selectedSet) {
+      if (selectedSet.has(norm)) {
+        artifacts.push(art);
+      } else if (art.heldBack) {
+        heldBackArtifacts.push(art);
+      }
+    } else if (art.heldBack && !options.includeHeldBack) {
+      heldBackArtifacts.push(art);
+    } else {
+      artifacts.push(art);
+    }
+  }
+
   const reclaimBytes = artifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
-  return {
+  const heldBackBytes = heldBackArtifacts.reduce((acc, a) => acc + a.sizeBytes, 0);
+  const ttlMs = Math.max(1000, Number(options.ttlMs ?? PLAN_TTL_MS));
+  const createdAt = new Date(nowMs).toISOString();
+  const expiresAt = new Date(nowMs + ttlMs).toISOString();
+  const planId = generatePlanId();
+  const planHash = computeDehydratePlanHash({
+    targetPath: resolved,
+    deletionMode,
+    respectRecentDays,
+    artifacts,
+  });
+
+  const plan: DehydratePlan = {
+    planId,
+    planHash,
+    createdAt,
+    expiresAt,
+    ttlMs,
     targetPath: resolved,
     name: formatDisplayName(resolved),
     isGitRepo: isGit,
     artifacts,
+    heldBackArtifacts,
     reclaimBytes,
+    heldBackBytes,
+    itemCount: artifacts.length,
+    highestDanger: highestDangerTier(artifacts),
+    deletionMode,
+    respectRecentDays,
+    selectedRelPaths: selectedSet ? Array.from(selectedSet).sort() : undefined,
+    includeHeldBack: Boolean(options.includeHeldBack),
   };
+
+  if (options.persistPlan) {
+    await saveDehydratePlan(plan);
+  }
+
+  return plan;
+}
+
+export interface ExecuteDehydrateOptions {
+  dryRun?: boolean;
+  roots?: string[];
+  deletionMode?: DeletionMode;
+  permanent?: boolean;
+  respectRecentDays?: number;
+  includeHeldBack?: boolean;
+  selectedRelPaths?: string[];
+  confirmPlanId?: string;
+  nowMs?: number;
 }
 
 export async function executeDehydrate(
   target: string,
-  options: { dryRun?: boolean; roots?: string[] } = {}
+  options: ExecuteDehydrateOptions = {}
 ): Promise<DehydrateResult> {
   const resolved = await resolveLocalProjectPath(target, options.roots);
-  const plan = await planDehydrate(resolved);
+  const nowMs = options.nowMs ?? Date.now();
+  let plan: DehydratePlan;
+  let confirmedPlanId: string | undefined;
+
+  if (options.confirmPlanId) {
+    const stored = await loadDehydratePlan(options.confirmPlanId);
+    if (!stored) {
+      throw new Error(
+        `Dehydrate plan "${options.confirmPlanId}" not found or already consumed. Generate a fresh plan with --plan.`
+      );
+    }
+    const expiresMs = Date.parse(stored.expiresAt);
+    if (!Number.isFinite(expiresMs) || nowMs > expiresMs) {
+      await deleteDehydratePlan(stored.planId);
+      throw new Error(
+        `Dehydrate plan "${stored.planId}" expired at ${stored.expiresAt} (15-minute TTL exceeded). Generate a new plan with --plan.`
+      );
+    }
+    const livePlan = await planDehydrate(resolved, {
+      deletionMode: stored.deletionMode,
+      respectRecentDays: stored.respectRecentDays,
+      selectedRelPaths: stored.selectedRelPaths,
+      includeHeldBack: Boolean(stored.includeHeldBack),
+      nowMs,
+    });
+    validateConfirmedPlan(stored, livePlan, nowMs);
+    plan = {
+      ...livePlan,
+      planId: stored.planId,
+      createdAt: stored.createdAt,
+      expiresAt: stored.expiresAt,
+      ttlMs: stored.ttlMs,
+    };
+    confirmedPlanId = stored.planId;
+  } else {
+    plan = await planDehydrate(resolved, {
+      deletionMode: options.deletionMode,
+      permanent: options.permanent,
+      respectRecentDays: options.respectRecentDays,
+      includeHeldBack: options.includeHeldBack,
+      selectedRelPaths: options.selectedRelPaths,
+      nowMs,
+    });
+  }
+
+  const trashedEntries: TrashedArtifactRecord[] = [];
 
   if (!options.dryRun) {
     for (const artifact of plan.artifacts) {
-      await fs.rm(artifact.absPath, { recursive: true, force: true });
+      const { canonicalTarget } = await assertSafeArtifactTarget(
+        resolved,
+        artifact.absPath,
+        artifact.relPath,
+        plan.isGitRepo
+      );
+      if (plan.deletionMode === 'trash') {
+        const record = await moveToTrash(
+          canonicalTarget,
+          artifact.relPath,
+          `${plan.name}-${artifact.relPath}`
+        );
+        trashedEntries.push(record);
+      } else {
+        await fs.rm(canonicalTarget, { recursive: true, force: true });
+      }
     }
+
+    if (confirmedPlanId) {
+      await deleteDehydratePlan(confirmedPlanId);
+    }
+
     const git = plan.isGitRepo ? await inspectGitRepo(resolved) : null;
     const repoKey = makeRepoKey({
       githubRepo: git?.githubRepo,
@@ -734,8 +946,15 @@ export async function executeDehydrate(
     targetPath: plan.targetPath,
     name: plan.name,
     removedArtifacts: plan.artifacts,
+    heldBackArtifacts: plan.heldBackArtifacts,
     reclaimedBytes: plan.reclaimBytes,
+    heldBackBytes: plan.heldBackBytes,
     dryRun: Boolean(options.dryRun),
+    deletionMode: plan.deletionMode,
+    trashedEntries: trashedEntries.length > 0 ? trashedEntries : undefined,
+    planId: plan.planId,
+    planHash: plan.planHash,
+    highestDanger: plan.highestDanger,
   };
 }
 
@@ -1821,16 +2040,37 @@ export async function executeBatchShelve(options: {
 export async function executeDehydrateAll(options: {
   dryRun?: boolean;
   roots?: string[];
+  deletionMode?: DeletionMode;
+  permanent?: boolean;
+  respectRecentDays?: number;
+  includeHeldBack?: boolean;
   onEvent?: (ev: BatchProgressEvent) => void;
 } = {}): Promise<{
   count: number;
   totalReclaimedBytes: number;
+  totalHeldBackBytes: number;
+  heldBackCount: number;
+  deletionMode: DeletionMode;
   results: DehydrateResult[];
 }> {
-  const scan = await scanProjects({ roots: options.roots, includeCloud: false });
+  const deletionMode: DeletionMode = options.permanent
+    ? 'permanent'
+    : (options.deletionMode ?? 'trash');
+  const respectRecentDays = options.includeHeldBack
+    ? 0
+    : Math.max(0, Number(options.respectRecentDays ?? DEFAULT_RECENT_HOLD_DAYS));
+
+  const scan = await scanProjects({
+    roots: options.roots,
+    includeCloud: false,
+    respectRecentDays,
+  });
   const candidates = scan.projects.filter(
     (p) => p.localPath && p.state !== 'shelved' && p.reclaimableBytes > 0
   );
+  const totalHeldBackBytes = scan.totals.totalHeldBackBytes ?? 0;
+  const heldBackCount = scan.projects.reduce((acc, p) => acc + (p.heldBackCount ?? 0), 0);
+
   options.onEvent?.({
     type: 'start',
     total: candidates.length,
@@ -1853,6 +2093,9 @@ export async function executeDehydrateAll(options: {
     const res = await executeDehydrate(p.localPath!, {
       dryRun: options.dryRun,
       roots: options.roots,
+      deletionMode,
+      respectRecentDays,
+      includeHeldBack: options.includeHeldBack,
     });
     results.push(res);
     totalReclaimedBytes += res.reclaimedBytes;
@@ -1868,6 +2111,9 @@ export async function executeDehydrateAll(options: {
   return {
     count: results.length,
     totalReclaimedBytes,
+    totalHeldBackBytes,
+    heldBackCount,
+    deletionMode,
     results,
   };
 }

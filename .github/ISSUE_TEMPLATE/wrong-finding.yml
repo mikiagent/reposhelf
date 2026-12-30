@@ -1,0 +1,52 @@
+name: Wrong Finding or Risk Rating
+description: Report a false positive, misclassified danger tier, inaccurate plain-English explanation, or wrong rebuild command.
+title: "[Wrong Finding]: "
+labels: ["safety", "diagnostics"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        RepoShelf aims for zero false positives and conservative risk ratings. Use this form if a folder was flagged incorrectly or given the wrong danger tier or rebuild command.
+  - type: input
+    id: artifact_path
+    attributes:
+      label: Flagged folder or artifact path
+      description: Relative path reported by `reposhelf scan` or `reposhelf dehydrate --plan`.
+      placeholder: "e.g. .terraform or vendor/bundle"
+    validations:
+      required: true
+  - type: input
+    id: rule_id
+    attributes:
+      label: Rule ID and reported danger tier
+      description: From `reposhelf scan --json` or the Web UI modal.
+      placeholder: "e.g. generic_dot_cache (Medium)"
+    validations:
+      required: true
+  - type: dropdown
+    id: issue_kind
+    attributes:
+      label: What is wrong?
+      options:
+        - Folder should NOT be flagged at all (contains irreplaceable data)
+        - Danger tier is too low (should be Medium or High)
+        - Danger tier is too high
+        - Rebuild command is inaccurate
+        - Plain-English explanation is misleading
+        - Recent-activity holdback did not trigger as expected
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Why is this finding wrong?
+      description: Explain the project ecosystem, what lives inside the folder, and what happened (or would happen) if deleted.
+    validations:
+      required: true
+  - type: input
+    id: git_tracked
+    attributes:
+      label: Was the folder gitignored or tracked?
+      placeholder: "gitignored / untracked / tracked in git"
+    validations:
+      required: true
