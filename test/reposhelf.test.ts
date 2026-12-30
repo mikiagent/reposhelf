@@ -1181,7 +1181,7 @@ test('21. expanded artifact catalog metadata, vendor/bundle & .terraform risk di
   assert.equal(lookupArtifactRule('apps/web/vendor/bundle')?.id, 'ruby_vendor_bundle');
   assert.ok(ARTIFACT_CATALOG.length >= 35);
 
-  // Detect new Fresher-coverage directories in a real git repo and verify plan metadata
+  // Detect expanded catalog directories in a real git repo and verify plan metadata
   const { repoDir } = await createTempRepoWithRemote('expanded-catalog-repo');
   await fs.writeFile(
     path.join(repoDir, '.gitignore'),
